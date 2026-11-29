@@ -49,7 +49,7 @@ base:
   vad:
     threshold: 0.5           # a window counts as speech at or above this probability
     neg_threshold: 0.35      # ... and as silence below this one (Silero's own default: threshold - 0.15); in between it is neither
-    silence_ms: 800          # this much silence after speech ends the turn
+    silence_ms: 3000         # this much silence after speech ends the turn; 3000 ms so pauses while thinking don't end a turn
     min_speech_ms: 300       # speech shorter than this (a cough, a click) never starts a turn
     max_turn_seconds: 60     # a turn is force-ended at this length and flagged as capped
     preroll_ms: 300          # audio kept from just before speech starts (and just after it ends), so no word is clipped

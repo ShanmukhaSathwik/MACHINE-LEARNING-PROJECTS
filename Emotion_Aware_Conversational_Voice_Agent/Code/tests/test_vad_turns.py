@@ -29,7 +29,9 @@ from vad_turns import SAMPLE_RATE as SR, WINDOW, TurnDetector, VadEvent, VadSett
 CODE_DIR = Path(__file__).resolve().parent.parent
 CLIPS = CODE_DIR / "data" / "my_voice_v2"
 CLIP_A, CLIP_B = CLIPS / "02_happy.wav", CLIPS / "05_sad.wav"
-SETTINGS = VadSettings.from_config(load_config("smoke_cpu"))
+SETTINGS = dataclasses.replace(VadSettings.from_config(load_config("smoke_cpu")), silence_ms=800.0)
+# the timing tests below are written for an 800 ms pause; the config's own value is checked in
+# test_settings_are_read_from_the_config_file
 
 
 # ---------------------------------------------------------------- synthetic audio + fake prob_fn
@@ -182,14 +184,14 @@ def test_int16_input_flush_and_reset():
 
 def test_settings_are_read_from_the_config_file():
     raw = yaml.safe_load((CODE_DIR / "gpu" / "gpu_config.yaml").read_text(encoding="utf-8"))["base"]["vad"]
-    assert raw == {"threshold": 0.5, "neg_threshold": 0.35, "silence_ms": 800, "min_speech_ms": 300,
+    assert raw == {"threshold": 0.5, "neg_threshold": 0.35, "silence_ms": 3000, "min_speech_ms": 300,
                    "max_turn_seconds": 60, "preroll_ms": 300}
     for preset in ("smoke_cpu", "gpu_12gb", "gpu_16gb", "gpu_24gb"):
         s = VadSettings.from_config(load_config(preset))
         assert dataclasses.asdict(s) == {k: float(v) for k, v in raw.items()}
-    det = TurnDetector(SETTINGS, LoudProb())
+    det = TurnDetector(VadSettings.from_config(load_config("smoke_cpu")), LoudProb())
     assert (det.silence_windows, det.min_speech_windows, det.preroll_samples, det.max_turn_samples) == \
-        (25, 10, 4800, 960_000)
+        (94, 10, 4800, 960_000)
 
 
 def test_a_config_value_changes_the_behaviour():
