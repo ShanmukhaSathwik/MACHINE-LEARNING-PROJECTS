@@ -56,6 +56,8 @@ Step 9b:
     Hands-free (--vad, step 3 of the web plan): gpu/vad_turns.py (Silero VAD) ends a turn after vad.silence_ms of
     silence (vad.max_turn_seconds cap, flagged); no Enter presses. The mic is open only while listening, never while
     the agent speaks (no barge-in). Push-to-talk (--live) is unchanged.
+    build_vad_detector / build_live_agent (step 4 of the web plan): the --vad detector and the real agent, built the
+    same way for the command line and for gpu/server.py (the localhost WebSocket server).
 
 CLI (consent is asked once, before anything is loaded and before the mic opens):
     python gpu/live_agent_gpu.py --wav data/my_voice_v2/01_neutral.wav --user sathwik --preset gpu_24gb
@@ -584,6 +586,29 @@ def load_real_parts(preset=None, play=True, with_memory=True):
     return cfg, parts
 
 
+def build_vad_detector(preset=None):
+    """The hands-free turn detector: the preset's vad.* settings + Silero VAD (gpu/vad_turns.py). Small and fast, so
+    callers build it before the big models (a missing silero-vad fails early). Raises ValueError / ImportError /
+    RuntimeError / OSError. Used by --vad and by gpu/server.py."""
+    import vad_turns
+    from device import load_config
+
+    return vad_turns.TurnDetector(vad_turns.VadSettings.from_config(load_config(preset)), vad_turns.load_silero())
+
+
+def build_live_agent(preset=None, play=True):
+    """load_real_parts + the "preset ...: parts loaded" line + LiveAgent(cfg, **parts) -> (cfg, agent).
+    Raises what load_real_parts raises. Used by the command line and by gpu/server.py (play=False there: the
+    browser plays the audio)."""
+    t0 = time.perf_counter()
+    cfg, parts = load_real_parts(preset, play=play)
+    ser = parts.get("ser_model") or {}
+    print(f"preset {cfg['preset']}: parts loaded in {time.perf_counter() - t0:.1f}s  "
+          f"(tau_conf {cfg['brain']['tau_conf']}, check_in_after {cfg['brain']['check_in_after']}, "
+          f"emotion model {ser.get('name')}{' [FALLBACK]' if ser.get('fallback') else ''})")
+    return cfg, LiveAgent(cfg, **parts)
+
+
 def memory_startup_line(memory, backend) -> str:
     where = memory.path
     if backend == "chroma":
@@ -841,26 +866,16 @@ def _main():
     detector = None
     if args.vad:                       # VAD first (small, fast): a missing silero-vad fails before the big models load
         try:
-            import vad_turns
-            from device import load_config
-
-            detector = vad_turns.TurnDetector(vad_turns.VadSettings.from_config(load_config(args.preset)),
-                                              vad_turns.load_silero())
+            detector = build_vad_detector(args.preset)
         except (ValueError, ImportError, RuntimeError, OSError) as e:
             print(f"ERROR: VAD not available: {e}", file=sys.stderr)
             return 1
 
-    t0 = time.perf_counter()
     try:
-        cfg, parts = load_real_parts(args.preset, play=not args.no_play)
+        cfg, agent = build_live_agent(args.preset, play=not args.no_play)
     except (ValueError, RuntimeError, OSError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    ser = parts.get("ser_model") or {}
-    print(f"preset {cfg['preset']}: parts loaded in {time.perf_counter() - t0:.1f}s  "
-          f"(tau_conf {cfg['brain']['tau_conf']}, check_in_after {cfg['brain']['check_in_after']}, "
-          f"emotion model {ser.get('name')}{' [FALLBACK]' if ser.get('fallback') else ''})")
-    agent = LiveAgent(cfg, **parts)
     if args.wav:
         _print_turn(agent.run_turn(user, args.wav))
         return 0

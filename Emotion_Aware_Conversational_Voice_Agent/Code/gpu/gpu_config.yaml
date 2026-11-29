@@ -54,6 +54,12 @@ base:
     max_turn_seconds: 60     # a turn is force-ended at this length and flagged as capped
     preroll_ms: 300          # audio kept from just before speech starts (and just after it ends), so no word is clipped
 
+  # Localhost WebSocket server for the live conversation (gpu/server.py; step 4 of the web plan).
+  # Loopback only: gpu/server.py refuses any other host unless it is started with --allow-remote.
+  server:
+    host: 127.0.0.1          # this computer only; --host overrides
+    port: 8765               # not 8000 (Chroma's server default); --port overrides
+
   # Speech emotion recognition (guesses the emotion from how the user sounds).
   ser:
     max_seconds: 20    # longer audio is cut to its LAST this-many seconds (the most recent speech) to protect GPU memory; the transcript still covers the whole turn

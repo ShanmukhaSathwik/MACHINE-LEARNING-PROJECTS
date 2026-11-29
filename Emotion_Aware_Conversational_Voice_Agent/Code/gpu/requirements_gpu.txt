@@ -28,6 +28,12 @@ pyttsx3==2.99          # scripts/fallback_tts.py, the voice when CSM fails (Wind
 # Not 6.3: released 2026-11-23, too new when pinned (rule: ~3 weeks). Not <= 6.2.2: they require torchaudio<2.10,
 # which conflicts with torch 2.15.
 silero-vad==6.2.3
+# Step 4 of the web plan (2026-11-28): localhost WebSocket server (gpu/server.py). uvicorn, websockets, httpx (FastAPI's
+# test client), anyio, pydantic and fastapi's other needs are already pinned below (chromadb's set): pip installs only
+# these two. Not fastapi 0.162.1/0.162.2: released 2026-11-07, too new when pinned (rule: ~3 weeks).
+# starlette pinned too (fastapi only asks for >=0.46) so installs repeat.
+fastapi==0.162.0
+starlette==1.10.0
 # Step D4 (2026-11-20): chroma memory backend (scripts/memory_manager.py ChromaMemoryManager, MiniLM on ONNX, no torch).
 # chromadb, onnxruntime and every package they need, same versions as requirements.txt
 # (huggingface_hub, python-dotenv, pyyaml are already pinned above).
