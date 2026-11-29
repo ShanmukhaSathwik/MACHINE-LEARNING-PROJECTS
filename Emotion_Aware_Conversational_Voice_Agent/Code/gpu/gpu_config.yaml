@@ -43,9 +43,20 @@ base:
     silence_dbfs: -45        # a 25 ms frame counts as speech only if its loudness (RMS) is above this level (0 = loudest possible)
     min_speech_seconds: 0.3  # a turn with less speech than this is skipped as silence and never sent to Whisper
 
+  # Voice activity detection: hands-free turns (gpu/vad_turns.py, Silero VAD on the CPU; live_agent_gpu.py --vad).
+  # Silero scores each 32 ms window (512 samples at 16 kHz) with a speech probability; times below are rounded up
+  # to whole windows. A preset can override any of these like any other block.
+  vad:
+    threshold: 0.5           # a window counts as speech at or above this probability
+    neg_threshold: 0.35      # ... and as silence below this one (Silero's own default: threshold - 0.15); in between it is neither
+    silence_ms: 800          # this much silence after speech ends the turn
+    min_speech_ms: 300       # speech shorter than this (a cough, a click) never starts a turn
+    max_turn_seconds: 60     # a turn is force-ended at this length and flagged as capped
+    preroll_ms: 300          # audio kept from just before speech starts (and just after it ends), so no word is clipped
+
   # Speech emotion recognition (guesses the emotion from how the user sounds).
   ser:
-    max_seconds: 20    # longer audio is cut to this many seconds to protect GPU memory
+    max_seconds: 20    # longer audio is cut to its LAST this-many seconds (the most recent speech) to protect GPU memory; the transcript still covers the whole turn
     # Fine-tuned T3 model (gpu/finetune_ser.py run gpu_24gb_20261112_1500, best epoch). Under $GPU_OUTPUTS_DIR when set.
     # If missing or it fails to load, the agent falls back to ser.model (pretrained) with a warning.
     checkpoint: "gpu/outputs/ser_finetune/gpu_24gb_20261112_1500/best"

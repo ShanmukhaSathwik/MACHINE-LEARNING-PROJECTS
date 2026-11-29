@@ -53,10 +53,14 @@ Step 9b:
     Push-to-talk (--live): Enter starts, Enter stops (sounddevice, mic's own rate -> 16 kHz mono like
     scripts/record.py), capped at ser.max_seconds (the emotion model reads no more than that). q quits.
     Scripted mode (--script): several wav files as one conversation for one user, debug view per turn.
+    Hands-free (--vad, step 3 of the web plan): gpu/vad_turns.py (Silero VAD) ends a turn after vad.silence_ms of
+    silence (vad.max_turn_seconds cap, flagged); no Enter presses. The mic is open only while listening, never while
+    the agent speaks (no barge-in). Push-to-talk (--live) is unchanged.
 
 CLI (consent is asked once, before anything is loaded and before the mic opens):
     python gpu/live_agent_gpu.py --wav data/my_voice_v2/01_neutral.wav --user sathwik --preset gpu_24gb
     python gpu/live_agent_gpu.py --live --user sathwik --preset gpu_24gb
+    python gpu/live_agent_gpu.py --vad --user sathwik --preset gpu_24gb        (hands-free; Ctrl+C quits)
     python gpu/live_agent_gpu.py --script rehearsal.yaml --preset gpu_24gb [--user NAME] [--no-play]
     python gpu/live_agent_gpu.py --wav some.wav --user test --preset smoke_cpu --no-play
 --script file: YAML {user: NAME (optional), turns: [{wav: PATH, label: LABEL (optional)}, ...]} or a list of
@@ -681,6 +685,39 @@ def live_loop(agent, user_id, max_seconds, input_fn=input, record_fn=record_push
             return 1
 
 
+def listen_vad(detector, mic=None, print_fn=print):
+    """One hands-free turn: open the mic, let the VAD detector (gpu/vad_turns.TurnDetector) decide when the user has
+    finished (vad.silence_ms of silence, or vad.max_turn_seconds), close the mic. Returns the turn_end event
+    (.audio = 16 kHz mono float32 with pre-roll, .capped). The mic is closed again before the agent answers."""
+    import vad_turns
+
+    return vad_turns.listen_turn(detector, mic=mic, on_speech=lambda ev: print_fn("  (hearing you...)"))
+
+
+def vad_loop(agent, user_id, listen_fn, print_fn=print) -> int:
+    """--vad: talk naturally, a pause ends the turn; no Enter presses. listen_fn() -> a vad_turns turn_end event.
+    The mic is only open inside listen_fn, and run_turn returns after the reply has finished playing, so the mic
+    never hears the agent's own voice (no barge-in). Ends after a deletion or a refusal, like live_loop; Ctrl+C quits."""
+    print_fn("Hands-free mode: talk naturally; a pause ends your turn. The mic is off while the agent speaks. "
+             "Ctrl+C quits.")
+    try:
+        while True:
+            print_fn("\n[listening]")
+            turn = listen_fn()
+            if turn.capped:
+                print_fn(f"  (turn cut at the {turn.duration:.0f} s cap)")
+            r = agent.run_turn(user_id, (turn.audio, MIC_TARGET_SR))
+            print_fn(debug_view(r))
+            if status_label(r) == "deleted":
+                print_fn("Your data was deleted and your consent withdrawn. Ending the session.")
+                return 0
+            if r["status"] == "refused":
+                return 1
+    except KeyboardInterrupt:
+        print_fn("\nStopped.")
+        return 0
+
+
 def parse_script(path):
     """(user or None, [{"wav": Path, "label": str or None}]) from a YAML or a PATH[,LABEL] text/CSV file."""
     path = Path(path)
@@ -771,6 +808,8 @@ def _main():
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--wav", help="one turn from a wav file")
     mode.add_argument("--live", action="store_true", help="push-to-talk with the default microphone")
+    mode.add_argument("--vad", action="store_true",
+                      help="hands-free with the default microphone: a pause ends the turn (Silero VAD); Ctrl+C quits")
     mode.add_argument("--script", help="several wav files as one conversation (YAML or PATH[,LABEL] lines)")
     ap.add_argument("--user", help="user id (letters, digits, '_', '.', '-'); --script may name it instead")
     ap.add_argument("--preset", help="preset name (default: $AGENT_PRESET, else smoke_cpu)")
@@ -799,6 +838,18 @@ def _main():
         print("No consent: nothing was run, recorded or stored.")
         return 1
 
+    detector = None
+    if args.vad:                       # VAD first (small, fast): a missing silero-vad fails before the big models load
+        try:
+            import vad_turns
+            from device import load_config
+
+            detector = vad_turns.TurnDetector(vad_turns.VadSettings.from_config(load_config(args.preset)),
+                                              vad_turns.load_silero())
+        except (ValueError, ImportError, RuntimeError, OSError) as e:
+            print(f"ERROR: VAD not available: {e}", file=sys.stderr)
+            return 1
+
     t0 = time.perf_counter()
     try:
         cfg, parts = load_real_parts(args.preset, play=not args.no_play)
@@ -816,6 +867,8 @@ def _main():
     if args.script:
         run_script(agent, user, turns)
         return 0
+    if args.vad:
+        return vad_loop(agent, user, lambda: listen_vad(detector))
     return live_loop(agent, user, float(cfg["ser"]["max_seconds"]))
 
 

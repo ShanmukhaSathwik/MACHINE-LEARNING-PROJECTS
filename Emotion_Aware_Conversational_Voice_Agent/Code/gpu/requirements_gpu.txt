@@ -22,6 +22,12 @@ pyyaml==6.0.3          # gpu/device.py reads gpu/gpu_config.yaml (same pin as re
 # Step 8b (pinned 2026-11-13 from the versions already installed in .venv312):
 sounddevice==0.5.6     # tts_gpu.py plays CSM audio in a background thread; scripts/record.py records the mic
 pyttsx3==2.99          # scripts/fallback_tts.py, the voice when CSM fails (Windows: SAPI5 via pywin32/comtypes)
+# Step 3 of the web plan (2026-11-28): Silero VAD for hands-free turns (gpu/vad_turns.py; live_agent_gpu.py --vad).
+# Needs only packaging + torch>=1.12 (both already installed; torchaudio is an optional extra since 6.2.3) and runs on
+# onnxruntime above. The model files ship inside the wheel: no download at first run.
+# Not 6.3: released 2026-11-23, too new when pinned (rule: ~3 weeks). Not <= 6.2.2: they require torchaudio<2.10,
+# which conflicts with torch 2.15.
+silero-vad==6.2.3
 # Step D4 (2026-11-20): chroma memory backend (scripts/memory_manager.py ChromaMemoryManager, MiniLM on ONNX, no torch).
 # chromadb, onnxruntime and every package they need, same versions as requirements.txt
 # (huggingface_hub, python-dotenv, pyyaml are already pinned above).

@@ -198,7 +198,9 @@ class SERModel:
         return build_output(logits.float().cpu().numpy(), self.index_map)
 
     def preprocess(self, y, sr, trim=True) -> np.ndarray:
-        """Mono, 16 kHz, trim silence (unless trim=False), cut to max_seconds. No loudness normalization."""
+        """Mono, 16 kHz, trim silence (unless trim=False), then keep the LAST max_seconds (the most recent speech of
+        a long turn; the transcript still covers all of it). No loudness normalization. Training clips (finetune_ser,
+        longest 5.1 s) never reach the cut."""
         import librosa
 
         y = np.asarray(y, dtype=np.float32)
@@ -210,7 +212,9 @@ class SERModel:
             y_trim, _ = librosa.effects.trim(y, top_db=TRIM_TOP_DB)
             if y_trim.size >= MIN_TRIMMED_SECONDS * SAMPLE_RATE:
                 y = y_trim
-        y = y[: int(self.max_seconds * SAMPLE_RATE)]
+        keep = int(self.max_seconds * SAMPLE_RATE)
+        if 0 < keep < y.size:
+            y = y[-keep:]
         return np.ascontiguousarray(y, dtype=np.float32)
 
     def predict_array(self, y, sr, trim=True) -> dict:
