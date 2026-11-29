@@ -53,6 +53,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 import response_generator  # noqa: E402  (scripts/; loads Code/.env)
 
 BACKENDS = ("qwen", "gemini", "template")
+# When the consumer closes a Qwen stream early (or it ends), generation is told to stop and the generation thread is
+# joined for at most this long (a stop takes effect at the next token; a long prompt's prefill has to finish first).
+GENERATION_JOIN_SECONDS = 10.0
 QUANTIZATIONS = ("4bit", "none")
 MIN_SENTENCE_WORDS = 3
 ABBREVIATIONS = {"dr", "mr", "mrs", "ms", "st", "vs", "e.g", "i.e", "prof", "jr", "sr"}
@@ -268,6 +271,7 @@ class LLM:
         self._backends = {"qwen": self._qwen_backend, "gemini": self._gemini_backend}
         self.last_reply = None
         self.last_complete = None
+        self.last_stream_timing = None   # {"t_first_token": perf_counter of the first text piece} per stream_reply
 
     # -- loading --
 
@@ -325,21 +329,30 @@ class LLM:
     def _qwen_backend(self, system_prompt, history, user_text, *, greedy, max_new_tokens):
         if self.model is None:
             raise RuntimeError("qwen model not loaded (call load(), or it is only a fallback for another backend)")
-        from transformers import TextIteratorStreamer
+        from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
+
+        import torch
 
         prompt = self.tokenizer.apply_chat_template(
             self.build_messages(system_prompt, history, user_text), **self.template_kwargs)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
         streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=True)
+        stop = threading.Event()
+
+        class StopWhenClosed(StoppingCriteria):
+            """Ends generation at the next token once the consumer has closed the stream (or it has ended)."""
+
+            def __call__(self, input_ids, scores, **kwargs):
+                return torch.full((input_ids.shape[0],), stop.is_set(), dtype=torch.bool, device=input_ids.device)
+
         gen = dict(**inputs, streamer=streamer, max_new_tokens=max_new_tokens,
+                   stopping_criteria=StoppingCriteriaList([StopWhenClosed()]),
                    pad_token_id=self.tokenizer.pad_token_id or self.tokenizer.eos_token_id)
         if greedy:
             gen.update(do_sample=False, temperature=None, top_p=None, top_k=None)
         else:
             gen.update(do_sample=True, **self.sampling)
         failure = []
-
-        import torch
 
         def run():
             try:
@@ -349,13 +362,21 @@ class LLM:
                 failure.append(e)
                 streamer.end()
 
-        thread = threading.Thread(target=run, daemon=True)
+        thread = threading.Thread(target=run, name="llm-generate", daemon=True)
         thread.start()
 
         def chunks():
-            for piece in streamer:
-                yield piece
-            thread.join()
+            # Producer / consumer: generate() runs on its own thread and fills the streamer's queue while the
+            # consumer (the voice) works on earlier sentences. Closing this generator early stops generation.
+            try:
+                for piece in streamer:
+                    yield piece
+            finally:
+                stop.set()
+                thread.join(timeout=GENERATION_JOIN_SECONDS)
+                if thread.is_alive():
+                    print(f"WARNING: LLM generation thread still running {GENERATION_JOIN_SECONDS:.0f} s after "
+                          "its stream was closed", file=sys.stderr)
             if failure:
                 raise failure[0]
 
@@ -399,6 +420,8 @@ class LLM:
         info = {"text": "", "sentences": [], "backend": None, "model": None, "fell_back": False,
                 "errors": [], "seconds": 0.0, "first_sentence_seconds": None}
         self.last_reply = info
+        timing = {"t_first_token": None}     # time.perf_counter() of the first text piece any backend gave
+        self.last_stream_timing = timing
         chain = self._chain()
         for name in chain:
             got_any, model = False, None
@@ -421,10 +444,17 @@ class LLM:
                         if c:
                             yield c
 
-                for chunk in chunks:
-                    for s in finished(sentences.feed(think.feed(chunk))):
-                        got_any = self._record(info, s, t0)
-                        yield s
+                try:
+                    for chunk in chunks:
+                        if timing["t_first_token"] is None and chunk:
+                            timing["t_first_token"] = time.perf_counter()
+                        for s in finished(sentences.feed(think.feed(chunk))):
+                            got_any = self._record(info, s, t0)
+                            yield s
+                finally:
+                    close = getattr(chunks, "close", None)   # stopped early: let the backend stop generating
+                    if close is not None:
+                        close()
                 for s in finished(sentences.feed(think.flush()) + sentences.flush()):
                     got_any = self._record(info, s, t0)
                     yield s

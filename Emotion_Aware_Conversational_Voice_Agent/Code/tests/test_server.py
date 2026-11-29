@@ -663,3 +663,39 @@ def test_the_page_js_unit_tests_pass():
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
     assert re.search(r"# pass \d+|ℹ pass \d+|pass \d+", out.stdout) and "fail 0" in out.stdout
+
+
+# ---------------------------------------------------------------- step 6: latency
+
+def test_the_server_passes_the_end_of_speech_to_run_turn(world):
+    cm, ws = start(world)
+    send_audio(ws, BURST)
+    until(ws, "listening")
+    t_now = time.perf_counter()
+    t_eos = world.agent.last_t_end_of_speech
+    assert isinstance(t_eos, float)
+    assert t_now - t_eos >= SETTINGS.silence_ms / 1000            # at least the pause the VAD waited for
+    leave(world, cm)
+
+
+def test_turn_result_never_carries_latency_even_when_run_turn_returns_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    consent = MemoryConsent()
+
+    class LatencyStub(StubAgent):
+        def run_turn(self, *a, **k):
+            r = super().run_turn(*a, **k)
+            r["latency"] = {"t_first_audio": 1.23, "reference": "end_of_speech"}
+            r["timings"] = {"total": 1.0}
+            return r
+
+    w = make_world(tmp_path, consent=consent, agent=LatencyStub(consent, sentence_delay=0.01, tone_seconds=0.05))
+    with running(w):
+        cm, ws = start(w)
+        send_audio(ws, BURST)
+        r = until(ws, "turn_result")[-1]
+        assert "latency" not in r and "timings" not in r
+        assert set(r) == {"type", *server.TURN_RESULT_KEYS, "status_label", "capped"}
+        until(ws, "listening")
+        leave(w, cm)
+    assert "latency" not in server.TURN_RESULT_KEYS

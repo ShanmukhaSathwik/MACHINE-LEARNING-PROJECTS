@@ -178,9 +178,10 @@ class StubAgent:
         fade = np.minimum(1.0, np.minimum(t, t[::-1]) / 0.01) if t.size else t   # 10 ms fades: no clicks
         return (0.3 * fade * np.sin(2 * np.pi * (440.0 + 110.0 * i) * t)).astype(np.float32)
 
-    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None) -> dict:
+    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None, t_end_of_speech=None) -> dict:
         check_user_id(user_id)
         t0 = time.perf_counter()
+        self.last_t_end_of_speech = t_end_of_speech    # accepted like LiveAgent's; the stub logs nothing
         rec = {k: None for k in RESULT_FIELDS}
         rec.update(user_id=user_id, session_id="stub", timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    crisis=False, abstained=False, check_in=False, retrieved_memories=[], tts_tags=[],
@@ -397,16 +398,19 @@ class Session:
             if ev.kind == "speech_start":
                 self.send({"type": "speech_start", "t": round(ev.t, 3)})
             elif ev.kind == "turn_end":
+                t_detected = time.perf_counter()       # same clock as run_turn's latency marks
+                s = self.state.detector.s
+                t_eos = live_agent_gpu.end_of_speech_time(ev, t_detected, s.preroll_ms, s.silence_ms)
                 self.busy = True
                 self.send({"type": "thinking", "duration": round(ev.duration, 3), "capped": bool(ev.capped)})
-                self.turn_task = asyncio.create_task(self._turn(ev))
+                self.turn_task = asyncio.create_task(self._turn(ev, t_eos))
                 return                                 # the rest of this block is ignored like any audio while busy
 
-    async def _turn(self, ev):
+    async def _turn(self, ev, t_end_of_speech=None):
         r = None
         try:
             run = partial(self.state.agent.run_turn, self.user_id, (ev.audio, SAMPLE_RATE), play=False,
-                          on_audio=make_on_audio(self.loop, self.out))
+                          on_audio=make_on_audio(self.loop, self.out), t_end_of_speech=t_end_of_speech)
             r = await self.loop.run_in_executor(self.state.executor, run)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()

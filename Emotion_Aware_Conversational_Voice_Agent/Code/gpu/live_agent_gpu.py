@@ -56,6 +56,12 @@ Step 9b:
     Hands-free (--vad, step 3 of the web plan): gpu/vad_turns.py (Silero VAD) ends a turn after vad.silence_ms of
     silence (vad.max_turn_seconds cap, flagged); no Enter presses. The mic is open only while listening, never while
     the agent speaks (no barge-in). Push-to-talk (--live) is unchanged.
+    latency (step 6 of the web plan): run_turn(..., t_end_of_speech=None) (keyword-only, optional) and one
+    time.perf_counter clock: t_end_of_speech, t_turn_start, t_asr_done, t_ser_done, t_llm_first_token,
+    t_first_sentence, t_first_audio, t_turn_done (seconds after the end of speech, or after turn start without it),
+    time_to_first_audio_s and first_audio_after_turn_start_s, in the log line's latency field (and run_turn's
+    result; the server's WebSocket turn_result does not carry it). --vad and gpu/server.py pass the end of speech
+    (end_of_speech_time: the VAD's decision minus the silence it waited for).
     build_vad_detector / build_live_agent (step 4 of the web plan): the --vad detector and the real agent, built the
     same way for the command line and for gpu/server.py (the localhost WebSocket server).
 
@@ -112,7 +118,12 @@ LOG_FIELDS = (
     "check_in", "reason", "mood_params", "retrieved_memories", "system_prompt", "llm_backend", "llm_model",
     "llm_fell_back", "llm_error", "reply", "voice_path", "voice_error", "time_to_first_audio", "tts_tags",
     "stored_memory_id", "fact", "timings", "ser_model", "memory_backend", "min_similarity",
+    "latency",
 )
+# latency (step 6 of the web plan): one monotonic clock (time.perf_counter) across the turn. Each t_* is seconds after
+# the reference (t_end_of_speech when the caller gave it, else t_turn_start), None if that point was not reached.
+LATENCY_KEYS = ("t_end_of_speech", "t_turn_start", "t_asr_done", "t_ser_done", "t_llm_first_token",
+                "t_first_sentence", "t_first_audio", "t_turn_done")
 # run_turn returns exactly these keys on every exit path (LOG_FIELDS + fields that are never logged).
 #   status          "ok" | "refused" | "repeat" | "delete" | "crisis"
 #   delete_step     "confirm" | "done" | "cancelled" on a delete turn, else None
@@ -145,6 +156,34 @@ def status_label(r) -> str:
     if r.get("status") == "delete":
         return DELETE_STATUS_LABELS.get(r.get("delete_step"), "delete")
     return r.get("status")
+
+
+def end_of_speech_time(event, t_detected, preroll_ms, silence_ms) -> float:
+    """time.perf_counter() value at which the user stopped talking, for a vad_turns turn_end event that was decided
+    at t_detected (also perf_counter). The detector decides silence_ms after the last speech window; event.end is
+    that last window plus the post-roll (min(preroll_ms, the pause), and the pause is at least silence_ms). A capped
+    turn was cut while the user was still talking: its end is the end of speech. Accurate to one 32 ms window."""
+    t, end = getattr(event, "t", None), getattr(event, "end", None)
+    if not isinstance(t, (int, float)) or not isinstance(end, (int, float)):
+        return t_detected
+    post = 0.0 if getattr(event, "capped", False) else min(float(preroll_ms), float(silence_ms)) / 1000.0
+    return t_detected - max(0.0, t - (end - post))
+
+
+def latency_record(marks) -> dict:
+    """The latency log field from perf_counter marks (LATENCY_KEYS): seconds after the reference, rounded to 1 ms,
+    plus time_to_first_audio_s (after the end of speech: what the user waits, VAD pause included) and
+    first_audio_after_turn_start_s (the part the pipeline controls)."""
+    eos, start = marks.get("t_end_of_speech"), marks.get("t_turn_start")
+    ref = eos if eos is not None else start
+    out = {k: (round(marks[k] - ref, 3) if marks.get(k) is not None and ref is not None else None)
+           for k in LATENCY_KEYS}
+    first = marks.get("t_first_audio")
+    out["time_to_first_audio_s"] = round(first - eos, 3) if first is not None and eos is not None else None
+    out["first_audio_after_turn_start_s"] = (round(first - start, 3) if first is not None and start is not None
+                                             else None)
+    out["reference"] = "end_of_speech" if eos is not None else "turn_start"
+    return out
 
 
 def top1_margin(probs) -> tuple:
@@ -379,8 +418,10 @@ class LiveAgent:
         """LLM sentences; the template if the LLM fails (or says nothing) before its first sentence. Never raises."""
         t0 = time.perf_counter()
         got = False
+        stream = None
         try:
-            for s in self.llm.stream_reply(system_prompt, history, transcript, strategy):
+            stream = self.llm.stream_reply(system_prompt, history, transcript, strategy)
+            for s in stream:
                 got = True
                 info["sentences"].append(s)
                 yield s
@@ -392,6 +433,11 @@ class LiveAgent:
             info["error"] = f"{type(e).__name__}: {str(e)[:300]}"
             if got:                          # part of the reply is already out: stop, do not start over
                 info["fell_back"] = True
+        finally:
+            # closed early (or failed): close the LLM stream too, so its generation thread stops (llm_gpu)
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
         if not got:
             text = response_generator.generate_reply_template(strategy, transcript, check_in)
             info.update(backend="template", model=None, fell_back=True)
@@ -420,19 +466,44 @@ class LiveAgent:
                    audio_chunks=int(voice_rec.get("audio_chunks") or 0),
                    on_audio_error=voice_rec.get("on_audio_error"))
 
-    def _finish(self, rec, stages, t_start) -> dict:
+    @staticmethod
+    def _mark_first_audio(marks, t_tts, voice_rec):
+        """No on_audio callback to stamp the first chunk (command line): the voice's own time_to_first_audio,
+        measured inside the tts stage, from t_tts. None if no audio was made (pyttsx3 / printed text)."""
+        if marks.get("t_first_audio") is not None:
+            return
+        stats = voice_rec.get("stats") if isinstance(voice_rec, dict) else None
+        ttfa = stats.get("time_to_first_audio") if isinstance(stats, dict) else None
+        if isinstance(ttfa, (int, float)):
+            marks["t_first_audio"] = t_tts + float(ttfa)
+
+    def _finish(self, rec, stages, t_start, marks=None) -> dict:
+        if marks is not None:
+            marks["t_turn_done"] = time.perf_counter()
+            rec["latency"] = latency_record(marks)
         rec["timings"] = {**stages.times, "total": round(time.perf_counter() - t_start, 4)}   # "log" itself not in it
         with stages("log"):
             path = self.logger.log(rec["user_id"], {k: rec[k] for k in LOG_FIELDS})
         rec["log_file"] = str(path) if path else None
         return rec
 
-    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None) -> dict:
+    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None, t_end_of_speech=None) -> dict:
         """One turn (order in the module docstring). Returns a dict with exactly RESULT_FIELDS on every path.
-        play / on_audio go to the voice for everything spoken this turn (see AgentVoice.speak); None = as before."""
+        play / on_audio go to the voice for everything spoken this turn (see AgentVoice.speak); None = as before.
+        t_end_of_speech: time.perf_counter() value at which the user stopped talking (end_of_speech_time), so the
+        latency log field can say how long the user waited; None (wav files, scripts) = measured from turn start."""
         check_user_id(user_id)
         t_start = time.perf_counter()
         stages = Stages()
+        if t_end_of_speech is not None and not isinstance(t_end_of_speech, (int, float)):
+            raise ValueError(f"t_end_of_speech must be a time.perf_counter() value, got {t_end_of_speech!r}")
+        marks = {"t_end_of_speech": t_end_of_speech, "t_turn_start": t_start}
+        if on_audio is not None:                       # stamp the first chunk handed over, then pass it on unchanged
+            user_on_audio = on_audio
+
+            def on_audio(audio_chunk, chunk_sr, text):
+                marks.setdefault("t_first_audio", time.perf_counter())
+                return user_on_audio(audio_chunk, chunk_sr, text)
 
         # 0. consent
         with stages("consent"):
@@ -448,6 +519,7 @@ class LiveAgent:
             y, sr = _load_audio(audio, sr)
             asr_out = self.asr.transcribe(y, sr=sr)
             transcript = " ".join(str(asr_out.get("text") or "").split())
+        marks["t_asr_done"] = time.perf_counter()
         if asr_out.get("skipped") or not has_words(transcript):
             voice_rec = self._speak(REPEAT_PROMPT, REPEAT_STRATEGY, play=play, on_audio=on_audio)
             rec = self._record(user_id, None, transcript or None, "repeat")
@@ -475,11 +547,13 @@ class LiveAgent:
                        reason=f"crisis phrase {crisis.get('phrase')!r} matched: fixed safe response, "
                               "emotion / mood / memory / LLM skipped",
                        reply=self.safety.SAFE_RESPONSE, tts_tags=tts_tags_for(strategy))
+            t_tts = time.perf_counter()
             with stages("tts"):
                 voice_rec = self._speak(self.safety.SAFE_RESPONSE, strategy, crisis=True, play=play,
                                         on_audio=on_audio)
             self._voice_fields(rec, voice_rec)
-            return self._finish(rec, stages, t_start)      # no memory, no history
+            self._mark_first_audio(marks, t_tts, voice_rec)
+            return self._finish(rec, stages, t_start, marks)      # no memory, no history
 
         rec = self._record(user_id, turn_id, transcript, "ok")
 
@@ -488,6 +562,7 @@ class LiveAgent:
             emo = self.emotion.predict_array(y, sr)
             probs = {c: float(v) for c, v in emo["probs"].items()}
             confidence, margin = top1_margin(probs)
+        marks["t_ser_done"] = time.perf_counter()
 
         # 4. abstain gate (threshold: brain.tau_conf, held by the MoodManagerV2 built from the config)
         mood = st["mood"]
@@ -524,6 +599,10 @@ class LiveAgent:
             sentences = self._reply_sentences(system_prompt, list(st["history"]), transcript, strategy, check_in,
                                               info)
             first = next(sentences)                     # never StopIteration: the template stands in
+        marks["t_first_sentence"] = time.perf_counter()
+        # set by llm_gpu.LLM.stream_reply for this reply (None for the template, or an LLM without it)
+        marks["t_llm_first_token"] = (getattr(self.llm, "last_stream_timing", None) or {}).get("t_first_token")
+        t_tts = time.perf_counter()
         with stages("tts"):
             voice_rec = self._speak(chain([first], sentences), strategy, play=play, on_audio=on_audio)
             for _ in sentences:                         # a voice that stopped early: still finish the reply text
@@ -532,6 +611,7 @@ class LiveAgent:
         rec.update(reply=reply, llm_backend=info["backend"], llm_model=info["model"],
                    llm_fell_back=info["fell_back"], llm_error=info["error"])
         self._voice_fields(rec, voice_rec)
+        self._mark_first_audio(marks, t_tts, voice_rec)
 
         # 10. fact extraction from the USER transcript only
         with stages("extract"):
@@ -543,7 +623,7 @@ class LiveAgent:
                 rec["fact"] = fact
 
         st["history"].append((transcript, reply))
-        return self._finish(rec, stages, t_start)
+        return self._finish(rec, stages, t_start, marks)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -651,6 +731,12 @@ def debug_view(r) -> str:
     ttfa = r.get("time_to_first_audio")
     lines.append(f"voice      : {r.get('voice_path')}   time to first audio "
                  + (f"{ttfa:.2f} s" if isinstance(ttfa, (int, float)) else "n/a"))
+    lat = r.get("latency") or {}
+    if isinstance(lat.get("first_audio_after_turn_start_s"), (int, float)):
+        stopped = lat.get("time_to_first_audio_s")
+        lines.append(f"latency    : first audio "
+                     + (f"{stopped:.2f} s" if isinstance(stopped, (int, float)) else "n/a")
+                     + f" after you stopped ({lat['first_audio_after_turn_start_s']:.2f} s after the turn started)")
     return "\n".join(lines)
 
 
@@ -729,9 +815,12 @@ def vad_loop(agent, user_id, listen_fn, print_fn=print) -> int:
         while True:
             print_fn("\n[listening]")
             turn = listen_fn()
+            t_detected = time.perf_counter()
             if turn.capped:
                 print_fn(f"  (turn cut at the {turn.duration:.0f} s cap)")
-            r = agent.run_turn(user_id, (turn.audio, MIC_TARGET_SR))
+            vad = (getattr(agent, "cfg", None) or {}).get("vad") or {}
+            t_eos = end_of_speech_time(turn, t_detected, vad.get("preroll_ms", 0), vad.get("silence_ms", 0))
+            r = agent.run_turn(user_id, (turn.audio, MIC_TARGET_SR), t_end_of_speech=t_eos)
             print_fn(debug_view(r))
             if status_label(r) == "deleted":
                 print_fn("Your data was deleted and your consent withdrawn. Ending the session.")

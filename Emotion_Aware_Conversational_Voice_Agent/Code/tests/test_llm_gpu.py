@@ -449,3 +449,120 @@ def test_integration_qwen3_06b_cpu():
     r = llm.generate_reply(system_prompt, [], "I'm walking home from class.", "NEUTRAL")
     assert r["backend"] == "qwen" and r["text"]
     assert "<think>" not in r["text"] and "</think>" not in r["text"]
+
+
+# ---------------------------------------------------------------- step 6: the Qwen producer / consumer
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+WORDS = "Hello there my friend. How are you feeling today? I am here for you. "
+SENTENCES = ["Hello there my friend.", "How are you feeling today?", "I am here for you."]
+
+
+class WordTokenizer:
+    """One token per word (with its trailing space), enough for TextIteratorStreamer and _qwen_backend."""
+
+    pad_token_id, eos_token_id = 0, 0
+
+    def __init__(self, text=WORDS):
+        self.vocab = ["<pad>"] + [w + " " for w in text.split()]
+
+    def apply_chat_template(self, messages, **kwargs):
+        return "PROMPT"
+
+    def __call__(self, prompt, return_tensors=None):
+        ids = {"input_ids": torch.tensor([[1, 2, 3]])}
+        return SimpleNamespace(to=lambda device: ids)
+
+    def decode(self, ids, **kwargs):
+        return "".join(self.vocab[i] for i in ids)
+
+
+class ThreadedFakeModel:
+    """generate() like transformers': runs on _qwen_backend's thread, puts one token at a time into the streamer,
+    checks the stopping criteria before every token, ends the streamer. Records what it did."""
+
+    device = "cpu"
+
+    def __init__(self, n_tokens, delay=0.0, fail_after=None, repeat=1):
+        self.ids = list(range(1, n_tokens + 1)) * repeat
+        self.delay, self.fail_after = delay, fail_after
+        self.produced, self.done_at, self.thread, self.stopped_early = 0, None, None, False
+
+    def generate(self, streamer, stopping_criteria, input_ids, **gen):
+        self.thread = threading.current_thread()
+        streamer.put(input_ids)                                   # the prompt (skipped by the streamer)
+        ids = input_ids
+        try:
+            for i, tok in enumerate(self.ids):
+                if bool(stopping_criteria(ids, None).all()):
+                    self.stopped_early = True
+                    break
+                if self.fail_after is not None and i == self.fail_after:
+                    raise RuntimeError("CUDA error: device-side assert (fake)")
+                time.sleep(self.delay)
+                streamer.put(torch.tensor([tok]))
+                ids = torch.cat([ids, torch.tensor([[tok]])], dim=1)
+                self.produced += 1
+        finally:
+            self.done_at = time.perf_counter()
+        streamer.end()
+
+
+def threaded_llm(model):
+    llm = make_llm()
+    llm.tokenizer, llm.model = WordTokenizer(), model
+    llm._backends["gemini"] = failing("no network in tests")
+    return llm
+
+
+def test_generation_runs_ahead_while_the_consumer_works_on_sentence_one():
+    model = ThreadedFakeModel(len(WORDS.split()), delay=0.002)
+    llm = threaded_llm(model)
+    got, asked_second_at = [], None
+    for s in llm.stream_reply("SYS", [], "hi", "NEUTRAL"):
+        got.append(s)
+        if len(got) == 1:
+            time.sleep(0.3)                                       # the voice synthesising sentence 1
+            asked_second_at = time.perf_counter()
+    assert got == SENTENCES                                       # order kept exactly
+    assert model.done_at is not None and model.done_at < asked_second_at   # it finished meanwhile: overlap
+    assert not model.thread.is_alive()
+    t = llm.last_stream_timing["t_first_token"]
+    assert t is not None and t <= model.done_at
+
+
+def test_an_error_in_the_generation_thread_ends_the_reply_cleanly_after_what_was_said():
+    model = ThreadedFakeModel(len(WORDS.split()), fail_after=6)   # fails inside sentence 2
+    llm = threaded_llm(model)
+    got = list(llm.stream_reply("SYS", [], "hi", "NEUTRAL"))
+    assert got == SENTENCES[:1]                                   # sentence 1 stands; nothing starts over
+    r = llm.last_reply
+    assert r["backend"] == "qwen" and "device-side assert" in r["errors"][0]["error"]
+    assert not model.thread.is_alive()
+
+
+def test_closing_the_stream_early_stops_generation_and_leaves_no_thread():
+    model = ThreadedFakeModel(len(WORDS.split()), delay=0.02, repeat=20)   # ~300 tokens, ~6 s if not stopped
+    llm = threaded_llm(model)
+    stream = llm.stream_reply("SYS", [], "hi", "NEUTRAL")
+    assert next(stream) == SENTENCES[0]
+    t0 = time.perf_counter()
+    stream.close()                                                # the consumer goes away (cancel / error)
+    assert time.perf_counter() - t0 < 2.0
+    assert model.stopped_early and not model.thread.is_alive()
+    assert model.produced < 40                                    # stopped within a token or two, not at the end
+
+
+def test_a_live_agent_turn_on_the_threaded_llm_finishes_and_the_thread_is_gone(tmp_path):
+    from test_live_agent import World
+
+    w = World(tmp_path)
+    model = ThreadedFakeModel(len(WORDS.split()), fail_after=6)
+    w.agent.llm = threaded_llm(model)
+    w.asr.text = "Today was a long day."
+    r = w.agent.run_turn("alice", (torch.zeros(16000).numpy(), 16000), t_end_of_speech=time.perf_counter())
+    assert r["status"] == "ok" and r["reply"] == SENTENCES[0] and "device-side assert" in r["llm_error"]
+    assert w.log_lines()[-1]["latency"]["t_llm_first_token"] is not None
+    assert not model.thread.is_alive()
