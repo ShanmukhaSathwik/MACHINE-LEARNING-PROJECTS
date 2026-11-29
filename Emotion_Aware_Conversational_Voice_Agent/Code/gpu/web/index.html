@@ -69,19 +69,19 @@
     </header>
 
     <div class="layout">
-      <main class="talk-column">
-        <section class="card stage" aria-label="Conversation status">
-          <div id="orb" class="orb" data-mode="thinking">
-            <div class="orb-inner">
-              <p id="status" class="status" aria-live="polite">Connecting</p>
-              <div class="bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
-            </div>
-          </div>
+      <!-- One card: circle + status on top, transcript in the middle (scrolls by itself), controls pinned at the bottom -->
+      <main class="card talk-card">
+        <section class="stage" aria-label="Conversation status">
+          <!-- data-mode (listening / thinking / speaking) is set on the circle by app.js; the label, bars and hint
+               below follow it with sibling selectors -->
+          <div id="orb" class="orb" data-mode="thinking" aria-hidden="true"></div>
+          <p id="status" class="status" aria-live="polite">Connecting</p>
+          <div class="bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
           <p id="hint" class="hint">One moment&hellip;</p>
         </section>
 
-        <section class="card transcript-card" aria-labelledby="transcript-title">
-          <h2 id="transcript-title" class="card-title">Conversation</h2>
+        <section class="transcript-area" aria-labelledby="transcript-title">
+          <h2 id="transcript-title" class="card-title visually-hidden">Conversation</h2>
           <div id="transcript" class="transcript" aria-live="polite">
             <p id="transcript-empty" class="muted">Your conversation will appear here.</p>
           </div>
