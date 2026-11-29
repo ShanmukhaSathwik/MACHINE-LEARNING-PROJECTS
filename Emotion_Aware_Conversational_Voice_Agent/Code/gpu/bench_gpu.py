@@ -98,7 +98,7 @@ def turn_row(r, turn_no, turn, text, ser_info, expect) -> dict:
     ttfa = r.get("time_to_first_audio")
     row = {
         "turn": turn_no, "label": turn.get("label"), "wav": Path(turn["wav"]).name, "text_override": text or "",
-        "status": r.get("status"),
+        "status": la.status_label(r),           # delete turns keep their delete_confirm / deleted / ... labels
         "asr_s": t.get("asr"), "emotion_s": t.get("emotion"), "abstain_s": t.get("abstain"), "mood_s": t.get("mood"),
         "memory_s": t.get("memory"), "llm_first_sentence_s": t.get("llm"),
         "voice_first_audio_s": ttfa if isinstance(ttfa, (int, float)) else None,

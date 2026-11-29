@@ -13,9 +13,9 @@ Usage:  python scripts/fallback_tts.py "Hello, this is the fallback voice."
 import sys
 
 
-def _print_text(text, error) -> None:
+def _print_text(text, error=None, line=None) -> None:
     """Last resort: show the reply on screen. Even a console that cannot print some characters must not raise."""
-    line = f"[voice unavailable: {type(error).__name__}] {text}"
+    line = line or f"[voice unavailable: {type(error).__name__}] {text}"
     try:
         print(line, flush=True)
     except Exception:  # noqa: BLE001  (e.g. a console encoding that cannot show an emoji)
@@ -51,6 +51,19 @@ def speak(text) -> str:
     except Exception as e:  # noqa: BLE001
         _print_text(text, e)
         return "text"
+
+
+def show(text) -> str:
+    """The fallback when the caller asked for no playback (live agent run_turn(play=False), e.g. a web server):
+    print the text, never speak it. Returns "text", or "none" for empty text. Never raises."""
+    try:
+        text = " ".join(str(text if text is not None else "").split())
+    except Exception:  # noqa: BLE001
+        text = ""
+    if not text:
+        return "none"
+    _print_text(text, line=f"[voice unavailable, playback off] {text}")
+    return "text"
 
 
 if __name__ == "__main__":

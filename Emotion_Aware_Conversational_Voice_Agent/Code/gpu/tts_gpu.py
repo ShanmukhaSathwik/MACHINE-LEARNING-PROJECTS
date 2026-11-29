@@ -576,14 +576,47 @@ class CSMVoice:
             raise RuntimeError(f"playback failed: {player.error}") from player.error
 
 
-def speak_with_fallback(text, strategy, voice=None, crisis=False, play=True) -> dict:
+def _new_record(strategy, crisis) -> dict:
+    """The record speak_with_fallback / speak_iter_with_fallback return. audio_chunks = CSM clips generated (one per
+    spoken sentence); audio_produced = at least one (pyttsx3 and printed text never produce audio);
+    on_audio_error = the first exception the on_audio callback raised (it is not called again after that)."""
+    return {"path": None, "strategy": strategy, "crisis": bool(crisis), "csm_sentences": 0,
+            "error": None, "stats": None, "audio_chunks": 0, "audio_produced": False, "on_audio_error": None}
+
+
+def _deliver(chunk, voice, record, on_audio):
+    """One CSM clip is out of speak_stream: count it and hand it to on_audio(audio, sr, sentence_text).
+    A callback error is recorded, never raised: it must not look like a CSM failure (no pyttsx3 fallback) and must
+    not abort the turn. The sentence text is CSMVoice.last_sentence["text"] (the text actually spoken, tags removed)."""
+    record["audio_chunks"] += 1
+    record["audio_produced"] = True
+    if on_audio is None or record["on_audio_error"] is not None:
+        return
+    audio, sr = chunk
+    text = (getattr(voice, "last_sentence", None) or {}).get("text")
+    try:
+        on_audio(audio, sr, text)
+    except Exception as e:  # noqa: BLE001  (the caller's bug, e.g. a closed web socket: record it, keep speaking)
+        record["on_audio_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+        log.warning("on_audio callback failed (%s); not called again for this reply", record["on_audio_error"])
+
+
+def _fallback(text, fallback_voice) -> str:
+    """fallback_tts.speak (pyttsx3, else printed); fallback_voice False = printed only, nothing on the speakers."""
+    return fallback_tts.speak(text) if fallback_voice else fallback_tts.show(text)
+
+
+def speak_with_fallback(text, strategy, voice=None, crisis=False, play=True, on_audio=None,
+                        fallback_voice=True) -> dict:
     """What the live agent calls once per reply. Tries voice (a loaded CSMVoice) sentence by sentence; on any
     exception (or with no voice) the part of the reply not yet spoken goes to scripts/fallback_tts.speak:
     pyttsx3, else the text is printed. Never raises for a CSM failure. Returns and logs the path used:
-    {"path": "csm" | "pyttsx3" | "text" | "none", "csm_sentences", "error", "strategy", "crisis", "stats"}."""
+    {"path": "csm" | "pyttsx3" | "text" | "none", "csm_sentences", "error", "strategy", "crisis", "stats",
+     "audio_chunks", "audio_produced", "on_audio_error"}.
+    on_audio(audio, sr, sentence_text): called once per CSM sentence as soon as its audio exists (see _deliver).
+    fallback_voice False: the fallback prints the text instead of speaking it with pyttsx3 (path "text")."""
     sentences = split_sentences(text)
-    record = {"path": None, "strategy": strategy, "crisis": bool(crisis), "csm_sentences": 0,
-              "error": None, "stats": None}
+    record = _new_record(strategy, crisis)
     if not sentences:
         record["path"] = "none"
         return record
@@ -591,8 +624,8 @@ def speak_with_fallback(text, strategy, voice=None, crisis=False, play=True) -> 
         record["error"] = "no CSMVoice loaded"
     else:
         try:
-            for _ in voice.speak_stream(sentences, strategy, crisis=crisis, play=play):
-                pass
+            for chunk in voice.speak_stream(sentences, strategy, crisis=crisis, play=play):
+                _deliver(chunk, voice, record, on_audio)
             record.update(path="csm", csm_sentences=len(sentences), stats=getattr(voice, "last_stream", None))
             log.info("tts path=csm strategy=%s crisis=%s sentences=%d", strategy, bool(crisis), len(sentences))
             return record
@@ -603,15 +636,17 @@ def speak_with_fallback(text, strategy, voice=None, crisis=False, play=True) -> 
             # what was already spoken by CSM is not repeated: played clips (live), else generated ones
             record["csm_sentences"] = int(stats.get("played" if play else "generated", 0) or 0)
     rest = strip_tags(" ".join(sentences[record["csm_sentences"]:]))
-    record["path"] = fallback_tts.speak(rest)
+    record["path"] = _fallback(rest, fallback_voice)
     log.warning("tts path=%s (fallback) strategy=%s crisis=%s csm_sentences=%d reason=%s",
                 record["path"], strategy, bool(crisis), record["csm_sentences"], record["error"])
     return record
 
 
-def speak_iter_with_fallback(sentences, strategy, voice=None, crisis=False, play=True) -> dict:
+def speak_iter_with_fallback(sentences, strategy, voice=None, crisis=False, play=True, on_audio=None,
+                             fallback_voice=True) -> dict:
     """speak_with_fallback for a STREAM of sentences (step 9a: the live agent feeds LLM.stream_reply in, so CSM
-    starts on the first sentence while the LLM is still writing the rest). Same record, same log line.
+    starts on the first sentence while the LLM is still writing the rest). Same record, same log line, same
+    on_audio / fallback_voice meaning.
     On any CSM exception (or with no voice) the sentences not yet spoken, plus whatever the stream still holds,
     go to scripts/fallback_tts.speak (tags stripped). Never raises for a CSM failure."""
     it = iter(sentences)
@@ -622,14 +657,13 @@ def speak_iter_with_fallback(sentences, strategy, voice=None, crisis=False, play
             consumed.append(s)
             yield s
 
-    record = {"path": None, "strategy": strategy, "crisis": bool(crisis), "csm_sentences": 0,
-              "error": None, "stats": None}
+    record = _new_record(strategy, crisis)
     if voice is None:
         record["error"] = "no CSMVoice loaded"
     else:
         try:
-            for _ in voice.speak_stream(feed(), strategy, crisis=crisis, play=play):
-                pass
+            for chunk in voice.speak_stream(feed(), strategy, crisis=crisis, play=play):
+                _deliver(chunk, voice, record, on_audio)
             if not consumed:
                 record["path"] = "none"
                 return record
@@ -646,7 +680,7 @@ def speak_iter_with_fallback(sentences, strategy, voice=None, crisis=False, play
     except Exception:  # noqa: BLE001  (a broken stream: speak what we have)
         remaining = []
     rest = strip_tags(" ".join(consumed[record["csm_sentences"]:] + remaining))
-    record["path"] = fallback_tts.speak(rest)
+    record["path"] = _fallback(rest, fallback_voice)
     log.warning("tts path=%s (fallback) strategy=%s crisis=%s csm_sentences=%d reason=%s",
                 record["path"], strategy, bool(crisis), record["csm_sentences"], record["error"])
     return record

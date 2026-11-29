@@ -385,11 +385,12 @@ def test_delete_by_voice_confirmed(tmp_path):
     _with_memory(w)
     w.events.clear()
     r1 = w.turn("Okay, delete all my data please.", probs=SAD, fact="The user wants their data deleted.")
-    assert r1["status"] == "delete_confirm" and w.voice.spoken[-1]["text"] == safety.DELETE_CONFIRM_PROMPT
+    assert r1["status"] == "delete" and r1["delete_step"] == "confirm"
+    assert w.voice.spoken[-1]["text"] == safety.DELETE_CONFIRM_PROMPT
     assert w.events == ["asr", "safety", "tts"]                       # no emotion / mood / memory / LLM / log
     assert len(w.log_lines()) == 1 and len(w.memory.list_user_facts("alice")) == 1
     r2 = w.turn("Yes.")
-    assert r2["status"] == "deleted" and r2["report"]["memories_removed"] == 1
+    assert r2["status"] == "delete" and r2["delete_step"] == "done" and r2["report"]["memories_removed"] == 1
     assert w.voice.spoken[-1]["text"] == safety.DELETE_DONE
     assert w.memory.list_user_facts("alice") == [] and not w.logger.path_for("alice").exists()
     assert not safety.consent_given("alice", w.consent_path)
@@ -402,9 +403,11 @@ def test_delete_by_voice_anything_but_yes_cancels_and_nothing_is_stored(tmp_path
     _with_memory(w)
     mood_before = w.agent._users["alice"]["mood"].get_mood_vector()
     turns_before = w.agent._users["alice"]["turns"]
-    assert w.turn("delete all my data")["status"] == "delete_confirm"
+    r0 = w.turn("delete all my data")
+    assert r0["status"] == "delete" and r0["delete_step"] == "confirm"
     r = w.turn(answer, fact="The user's exam moved to Tuesday.")
-    assert r["status"] == "delete_cancelled" and w.voice.spoken[-1]["text"] == safety.DELETE_CANCELLED
+    assert r["status"] == "delete" and r["delete_step"] == "cancelled"
+    assert w.voice.spoken[-1]["text"] == safety.DELETE_CANCELLED
     assert len(w.memory.list_user_facts("alice")) == 1 and len(w.log_lines()) == 1     # neither turn logged
     assert w.agent._users["alice"]["mood"].get_mood_vector() == mood_before
     assert w.agent._users["alice"]["turns"] == turns_before

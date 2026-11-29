@@ -37,8 +37,15 @@ Per-user isolation: mood state, conversation history, consent check, turn counte
 keyed by user_id. delete_user_data(user_id) = memory_manager.delete_all_my_data (memories, consent record, that
 user's session logs) + this session's state for that user.
 
+run_turn(user_id, audio, sr=None, *, play=None, on_audio=None) (step 2 of the web plan):
+    Every exit path returns exactly RESULT_FIELDS; status is ok / refused / repeat / delete / crisis (a delete turn
+    says which step in delete_step; status_label() gives the old delete_confirm / deleted / delete_cancelled labels
+    the command line and bench_gpu still show). play / on_audio go to AgentVoice.speak for this turn only: play=False
+    plays nothing and waits on nothing; on_audio(audio, sr, sentence_text) gets each CSM sentence as soon as it exists.
+    audio_produced says whether any audio was made (pyttsx3 / printed text never make any). Logging is unchanged.
+
 Step 9b:
-    Emotion model = ser.checkpoint (T3) through ser_gpu.load_ser_with_fallback; the pretrained ser.model only if the
+    Emotion model =ser.checkpoint (T3) through ser_gpu.load_ser_with_fallback; the pretrained ser.model only if the
     checkpoint is missing or fails to load (one warning). Every log line records ser_model {name, fallback}.
     Delete all my data by voice: safety.DELETE_PHRASE -> "say yes to confirm" -> next turn: yes deletes
     (delete_user_data), anything else cancels. Neither turn is logged, stored, added to history or fed to the mood.
@@ -100,6 +107,19 @@ LOG_FIELDS = (
     "llm_fell_back", "llm_error", "reply", "voice_path", "voice_error", "time_to_first_audio", "tts_tags",
     "stored_memory_id", "fact", "timings", "ser_model", "memory_backend", "min_similarity",
 )
+# run_turn returns exactly these keys on every exit path (LOG_FIELDS + fields that are never logged).
+#   status          "ok" | "refused" | "repeat" | "delete" | "crisis"
+#   delete_step     "confirm" | "done" | "cancelled" on a delete turn, else None
+#   report          delete_all_my_data's report on delete_step "done", else None
+#   asr_reason      why the user was asked to repeat ("silence", "empty", "no words in the transcript"), else None
+#   audio_produced  True if the voice made audio (CSM); False for pyttsx3 / printed text / no voice call
+#   audio_chunks    CSM clips made (one per spoken sentence); on_audio_error: the on_audio callback's first error
+#   log_file        the session log written to (ok and crisis turns only), else None
+RESULT_FIELDS = LOG_FIELDS + ("log_file", "asr_reason", "report", "delete_step", "audio_produced", "audio_chunks",
+                              "on_audio_error")
+STATUSES = ("ok", "refused", "repeat", "delete", "crisis")
+# The labels the command line, scripted runs and bench_gpu CSVs show for a delete turn (unchanged from step 9b).
+DELETE_STATUS_LABELS = {"confirm": "delete_confirm", "done": "deleted", "cancelled": "delete_cancelled"}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -111,6 +131,14 @@ def check_user_id(user_id) -> str:
         raise ValueError(f"user_id must be letters, digits, '_', '.' or '-' (not starting with '.', '_' or '-'), "
                          f"got {user_id!r}")
     return user_id
+
+
+def status_label(r) -> str:
+    """The status as the command line has always shown it: a delete turn is shown by its step
+    (delete_confirm / deleted / delete_cancelled); every other status as it is."""
+    if r.get("status") == "delete":
+        return DELETE_STATUS_LABELS.get(r.get("delete_step"), "delete")
+    return r.get("status")
 
 
 def top1_margin(probs) -> tuple:
@@ -206,20 +234,32 @@ def build_memory(cfg_memory, memory_file, vector_store_dir, warn=None, embedding
 
 
 class AgentVoice:
-    """Voice port: speak(text or iterable of sentences, strategy, crisis=False) -> {"path", "error", "stats", ...}.
+    """Voice port: speak(text or iterable of sentences, strategy, crisis=False, play=None, on_audio=None)
+    -> {"path", "error", "stats", "audio_produced", "audio_chunks", "on_audio_error", ...}.
     gpu/tts_gpu is imported on first use: a string goes to speak_with_fallback, a stream to speak_iter_with_fallback.
-    csm = a loaded tts_gpu.CSMVoice, or None (fallback voice only). Receives the strategy only, never emotion (P6)."""
+    csm = a loaded tts_gpu.CSMVoice, or None (fallback voice only). Receives the strategy only, never emotion (P6).
+
+    play=None uses the play setting given at construction (as before). play=False for this call: nothing goes to the
+    speakers and nothing waits on playback - CSM audio is only generated, and if the fallback is needed it prints the
+    text instead of speaking it with pyttsx3. play=True plays even if the voice was built with play=False.
+    on_audio(audio, sample_rate, sentence_text) is called once per CSM sentence as soon as its audio exists; its
+    errors are recorded (on_audio_error), never raised. pyttsx3 / printed text make no audio and never call it."""
 
     def __init__(self, csm=None, play=True):
         self.csm = csm
         self.play = bool(play)
 
-    def speak(self, sentences, strategy, crisis=False) -> dict:
+    def speak(self, sentences, strategy, crisis=False, play=None, on_audio=None) -> dict:
         import tts_gpu
 
+        kw = {"voice": self.csm, "crisis": crisis, "play": self.play if play is None else bool(play)}
+        if on_audio is not None:
+            kw["on_audio"] = on_audio
+        if play is False:
+            kw["fallback_voice"] = False
         if isinstance(sentences, str):
-            return tts_gpu.speak_with_fallback(sentences, strategy, voice=self.csm, crisis=crisis, play=self.play)
-        return tts_gpu.speak_iter_with_fallback(sentences, strategy, voice=self.csm, crisis=crisis, play=self.play)
+            return tts_gpu.speak_with_fallback(sentences, strategy, **kw)
+        return tts_gpu.speak_iter_with_fallback(sentences, strategy, **kw)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -275,48 +315,54 @@ class LiveAgent:
         self._users.pop(user_id, None)
         return report
 
-    def _delete_by_voice(self, user_id, st, transcript):
+    def _delete_by_voice(self, user_id, st, transcript, play=None, on_audio=None):
         """safety.DELETE_PHRASE -> ask for a spoken yes; the NEXT turn confirms (yes) or cancels (anything else).
-        Returns the turn's result for these turns, None for an ordinary turn. Nothing here is logged or stored."""
+        Returns the turn's result for these turns (status "delete", delete_step confirm / done / cancelled), None
+        for an ordinary turn. Nothing here is logged or stored."""
         wants = getattr(self.safety, "wants_delete_all", safety_module.wants_delete_all)
         is_yes = getattr(self.safety, "is_spoken_yes", safety_module.is_spoken_yes)
         text = lambda name: getattr(self.safety, name, getattr(safety_module, name))  # noqa: E731
+
+        def answer(step, reply, report=None):
+            voice_rec = self._speak(reply, REPEAT_STRATEGY, play=play, on_audio=on_audio)
+            r = self._record(user_id, None, transcript, "delete")
+            r.update(delete_step=step, reply=reply, report=report)
+            self._voice_fields(r, voice_rec)
+            return r
+
         if st.get("pending_delete"):
             st["pending_delete"] = False
             if is_yes(transcript):
                 report = self.delete_user_data(user_id)
-                voice_rec = self._speak(text("DELETE_DONE"), REPEAT_STRATEGY)
-                return {"status": "deleted", "user_id": user_id, "transcript": transcript, "report": report,
-                        "reply": text("DELETE_DONE"), "voice_path": voice_rec.get("path")}
-            voice_rec = self._speak(text("DELETE_CANCELLED"), REPEAT_STRATEGY)
-            return {"status": "delete_cancelled", "user_id": user_id, "transcript": transcript,
-                    "reply": text("DELETE_CANCELLED"), "voice_path": voice_rec.get("path")}
+                return answer("done", text("DELETE_DONE"), report)
+            return answer("cancelled", text("DELETE_CANCELLED"))
         if wants(transcript):
             st["pending_delete"] = True
-            voice_rec = self._speak(text("DELETE_CONFIRM_PROMPT"), REPEAT_STRATEGY)
-            return {"status": "delete_confirm", "user_id": user_id, "transcript": transcript,
-                    "reply": text("DELETE_CONFIRM_PROMPT"), "voice_path": voice_rec.get("path")}
+            return answer("confirm", text("DELETE_CONFIRM_PROMPT"))
         return None
 
     # -- speaking --
 
-    def _speak(self, text_or_stream, strategy, crisis=False) -> dict:
-        """voice.speak, and if the voice itself raises (it should not), the fallback voice directly."""
+    def _speak(self, text_or_stream, strategy, crisis=False, play=None, on_audio=None) -> dict:
+        """voice.speak, and if the voice itself raises (it should not), the fallback voice directly.
+        play / on_audio are passed on only when given, so the call is exactly as before without them.
+        play=False: the fallback prints the text instead of speaking it (nothing goes to the speakers)."""
         if isinstance(text_or_stream, str):
             text, stream = text_or_stream, None
         else:
             spoken = []
             stream = (spoken.append(s) or s for s in text_or_stream)
+        kw = {k: v for k, v in (("play", play), ("on_audio", on_audio)) if v is not None}
         try:
-            rec = self.voice.speak(text_or_stream if stream is None else stream, strategy, crisis=crisis)
+            rec = self.voice.speak(text_or_stream if stream is None else stream, strategy, crisis=crisis, **kw)
             return dict(rec or {})
         except Exception as e:  # noqa: BLE001
             if stream is not None:
                 for _ in stream:                 # drain: each item lands in `spoken` once
                     pass
                 text = " ".join(spoken)
-            return {"path": fallback_tts.speak(text), "error": f"voice crashed: {type(e).__name__}: {e}",
-                    "stats": None}
+            path = fallback_tts.show(text) if play is False else fallback_tts.speak(text)
+            return {"path": path, "error": f"voice crashed: {type(e).__name__}: {e}", "stats": None}
 
     # -- reply --
 
@@ -350,17 +396,23 @@ class LiveAgent:
     # -- the turn --
 
     def _record(self, user_id, turn_id, transcript, status) -> dict:
-        rec = {k: None for k in LOG_FIELDS}
+        """The result of every exit path: all RESULT_FIELDS, None / empty / False where a field does not apply.
+        Only the LOG_FIELDS part is ever written to the log (ok and crisis turns, in _finish)."""
+        rec = {k: None for k in RESULT_FIELDS}
         rec.update(user_id=user_id, session_id=self.session_id, turn_id=turn_id, status=status,
                    timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"), transcript=transcript,
                    crisis=False, abstained=False, check_in=False, retrieved_memories=[], tts_tags=[],
-                   ser_model=self.ser_model, memory_backend=self.memory_backend, min_similarity=self.min_similarity)
+                   ser_model=self.ser_model, memory_backend=self.memory_backend, min_similarity=self.min_similarity,
+                   audio_produced=False, audio_chunks=0)
         return rec
 
     def _voice_fields(self, rec, voice_rec):
         stats = voice_rec.get("stats") or {}
         rec.update(voice_path=voice_rec.get("path"), voice_error=voice_rec.get("error"),
-                   time_to_first_audio=stats.get("time_to_first_audio") if isinstance(stats, dict) else None)
+                   time_to_first_audio=stats.get("time_to_first_audio") if isinstance(stats, dict) else None,
+                   audio_produced=bool(voice_rec.get("audio_produced", False)),
+                   audio_chunks=int(voice_rec.get("audio_chunks") or 0),
+                   on_audio_error=voice_rec.get("on_audio_error"))
 
     def _finish(self, rec, stages, t_start) -> dict:
         rec["timings"] = {**stages.times, "total": round(time.perf_counter() - t_start, 4)}   # "log" itself not in it
@@ -369,7 +421,9 @@ class LiveAgent:
         rec["log_file"] = str(path) if path else None
         return rec
 
-    def run_turn(self, user_id, audio, sr=None) -> dict:
+    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None) -> dict:
+        """One turn (order in the module docstring). Returns a dict with exactly RESULT_FIELDS on every path.
+        play / on_audio go to the voice for everything spoken this turn (see AgentVoice.speak); None = as before."""
         check_user_id(user_id)
         t_start = time.perf_counter()
         stages = Stages()
@@ -378,8 +432,9 @@ class LiveAgent:
         with stages("consent"):
             consented = self._consent_ok(user_id)
         if not consented:
-            return {"status": "refused", "user_id": user_id,
-                    "reason": "no consent on record: nothing was recorded or stored"}
+            rec = self._record(user_id, None, None, "refused")
+            rec["reason"] = "no consent on record: nothing was recorded or stored"
+            return rec
         st = self._state(user_id)
 
         # 1. ASR
@@ -388,10 +443,12 @@ class LiveAgent:
             asr_out = self.asr.transcribe(y, sr=sr)
             transcript = " ".join(str(asr_out.get("text") or "").split())
         if asr_out.get("skipped") or not has_words(transcript):
-            voice_rec = self._speak(REPEAT_PROMPT, REPEAT_STRATEGY)
-            return {"status": "repeat", "user_id": user_id, "reply": REPEAT_PROMPT,
-                    "asr_reason": asr_out.get("reason") or "no words in the transcript",
-                    "voice_path": voice_rec.get("path"), "timings": dict(stages.times)}
+            voice_rec = self._speak(REPEAT_PROMPT, REPEAT_STRATEGY, play=play, on_audio=on_audio)
+            rec = self._record(user_id, None, transcript or None, "repeat")
+            rec.update(reply=REPEAT_PROMPT, asr_reason=asr_out.get("reason") or "no words in the transcript",
+                       timings=dict(stages.times))
+            self._voice_fields(rec, voice_rec)
+            return rec
 
         # 2. crisis check (first, always: it also cancels a pending deletion)
         with stages("safety"):
@@ -399,7 +456,7 @@ class LiveAgent:
         if crisis.get("matched"):
             st["pending_delete"] = False
         else:
-            handled = self._delete_by_voice(user_id, st, transcript)
+            handled = self._delete_by_voice(user_id, st, transcript, play=play, on_audio=on_audio)
             if handled is not None:
                 return handled                              # not logged, not stored, mood untouched
 
@@ -413,7 +470,8 @@ class LiveAgent:
                               "emotion / mood / memory / LLM skipped",
                        reply=self.safety.SAFE_RESPONSE, tts_tags=tts_tags_for(strategy))
             with stages("tts"):
-                voice_rec = self._speak(self.safety.SAFE_RESPONSE, strategy, crisis=True)
+                voice_rec = self._speak(self.safety.SAFE_RESPONSE, strategy, crisis=True, play=play,
+                                        on_audio=on_audio)
             self._voice_fields(rec, voice_rec)
             return self._finish(rec, stages, t_start)      # no memory, no history
 
@@ -461,7 +519,7 @@ class LiveAgent:
                                               info)
             first = next(sentences)                     # never StopIteration: the template stands in
         with stages("tts"):
-            voice_rec = self._speak(chain([first], sentences), strategy)
+            voice_rec = self._speak(chain([first], sentences), strategy, play=play, on_audio=on_audio)
             for _ in sentences:                         # a voice that stopped early: still finish the reply text
                 pass
         reply = " ".join(info["sentences"])
@@ -536,7 +594,7 @@ def memory_startup_line(memory, backend) -> str:
 def debug_view(r) -> str:
     """Short per-turn view: transcript, abstained, confidence, mood scores, strategy, check_in, reason, voice path,
     time to first audio."""
-    status = r.get("status")
+    status = status_label(r)
     if status == "refused":
         return f"[refused] {r.get('reason')}"
     if status == "repeat":
@@ -616,7 +674,7 @@ def live_loop(agent, user_id, max_seconds, input_fn=input, record_fn=record_push
         y = record_fn(max_seconds, input_fn=input_fn)
         r = agent.run_turn(user_id, (y, MIC_TARGET_SR))
         print_fn(debug_view(r))
-        if r["status"] == "deleted":
+        if status_label(r) == "deleted":
             print_fn("Your data was deleted and your consent withdrawn. Ending the session.")
             return 0
         if r["status"] == "refused":
@@ -676,13 +734,13 @@ def run_script(agent, user_id, turns, print_fn=print) -> list:
         r = agent.run_turn(user_id, t["wav"])
         print_fn(debug_view(r))
         results.append(r)
-        if r["status"] in ("deleted", "refused"):
+        if status_label(r) in ("deleted", "refused"):
             break
     return results
 
 
 def _print_turn(r):
-    print(f"\nstatus     : {r['status']}")
+    print(f"\nstatus     : {status_label(r)}")
     if r["status"] not in ("ok", "crisis"):
         print(debug_view(r))
         return
