@@ -11,11 +11,16 @@ test_server.py - step 4 of the web plan: gpu/server.py, the localhost WebSocket 
 CPU only: StubAgent, a fake scorer (loud window = speech), FastAPI's TestClient. No GPU, no mic, no model download;
 nothing is written outside tmp_path (the safety module's file functions fail the test if the stub path calls them).
 One optional test streams a my_voice_v2 clip through the real Silero VAD (skipped if the clip or silero-vad is missing).
+Step 5: the browser page at / and its files under /static (gpu/web/), and the page's JS unit tests
+(tests/web/audio.test.mjs, run with node; skipped if node is not installed).
 """
 import asyncio
 import dataclasses
 import importlib.util
 import json
+import re
+import shutil
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -573,3 +578,88 @@ def test_a_real_clip_through_silero_gives_one_turn(tmp_path, monkeypatch):
         assert types(got)[:3] == ["speech_start", "thinking", "speaking"] and got[-2]["status"] == "ok"
         leave(w, cm)
     assert len(agent.completed) == 1
+
+
+# ---------------------------------------------------------------- step 5: the browser page
+
+WEB_DIR = CODE_DIR / "gpu" / "web"
+WEB_FILES = {"app.js": "text/javascript", "audio.js": "text/javascript", "protocol.js": "text/javascript",
+             "mic-worklet.js": "text/javascript", "styles.css": "text/css"}
+NODE = shutil.which("node")
+needs_node = pytest.mark.skipif(NODE is None, reason="node not installed (optional: the page's JS unit tests)")
+
+
+def test_the_page_is_served_at_the_root(world):
+    r = world.client.get("/")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert r.headers["cache-control"] == "no-store"
+    for text in ("Before we talk", "I understand and agree to start a conversation", "Start talking", "No thanks",
+                 "Why did it answer this way?", "Memories used"):
+        assert text in r.text
+
+
+@pytest.mark.parametrize("name", sorted(WEB_FILES))
+def test_static_files_are_served_with_the_right_type(world, name):
+    r = world.client.get(f"/static/{name}")
+    assert r.status_code == 200 and r.headers["content-type"].startswith(WEB_FILES[name])
+    assert r.headers["cache-control"] == "no-store"
+    assert r.content == (WEB_DIR / name).read_bytes()
+
+
+@pytest.mark.parametrize("path", ["/static/missing.js", "/static/../server.py", "/static/..%2Fserver.py",
+                                  "/static/%2e%2e/server.py", "/server.py", "/static/"])
+def test_missing_files_and_paths_outside_the_web_folder_are_not_served(world, path):
+    r = world.client.get(path)
+    assert r.status_code == 404
+    assert "import" not in r.text                     # never the server's source
+
+
+def test_the_page_loads_scripts_from_static_only_and_no_cdn():
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    scripts = re.findall(r"<script\b[^>]*>", html)
+    assert scripts and all(re.search(r'\bsrc="/static/[\w.-]+\.js"', s) for s in scripts)   # no inline, no CDN
+    external = [h for h in re.findall(r'\bhref="([^"]+)"', html) if not h.startswith("/")]
+    assert external and all(h.startswith(("https://fonts.googleapis.com", "https://fonts.gstatic.com")) for h in external)
+    for js in WEB_DIR.glob("*.js"):
+        imports = re.findall(r'\bfrom\s+"([^"]+)"', js.read_text(encoding="utf-8"))
+        assert all(i.startswith("./") for i in imports), (js.name, imports)                    # local modules only
+
+
+def test_the_microphone_is_only_requested_by_the_start_button():
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    audio_js = (WEB_DIR / "audio.js").read_text(encoding="utf-8")
+    assert "getUserMedia" not in app_js and "getUserMedia" not in (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert audio_js.count("getUserMedia(") == 1                   # one call: MicCapture.start
+    assert app_js.count("mic.start()") == 1 and app_js.count("new MicCapture(") == 1
+    start_body = app_js.split("async function start()", 1)[1].split("\n}\n", 1)[0]
+    assert "new MicCapture(" in start_body and "s.mic.start()" in start_body               # only inside start()
+    assert '$("start").addEventListener("click", start)' in app_js
+    for flag in ("echoCancellation: true", "noiseSuppression: true", "autoGainControl: true"):
+        assert flag in audio_js
+
+
+def test_with_the_page_mounted_binding_and_the_origin_check_are_unchanged(world):
+    assert resolve_bind(CFG) == ("127.0.0.1", 8765)
+    with pytest.raises(ValueError, match="--allow-remote"):
+        resolve_bind(CFG, host="0.0.0.0")
+    assert world.client.get("/").status_code == 200
+    cm, ws = start(world, origin="http://127.0.0.1:8765")        # the page's own origin
+    leave(world, cm)
+    with connect(world, origin="http://evil.example") as ws:
+        got = until(ws, "<close>")
+    assert got[0]["code"] == "origin_refused" and got[1]["code"] == CLOSE_POLICY
+
+
+@needs_node
+def test_every_page_script_parses():
+    for js in sorted(WEB_DIR.glob("*.js")):
+        out = subprocess.run([NODE, "--check", str(js)], capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, f"{js.name}: {out.stderr}"
+
+
+@needs_node
+def test_the_page_js_unit_tests_pass():
+    out = subprocess.run([NODE, "--test", str(CODE_DIR / "tests" / "web" / "audio.test.mjs")], cwd=CODE_DIR,
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+    assert re.search(r"# pass \d+|ℹ pass \d+|pass \d+", out.stdout) and "fail 0" in out.stdout

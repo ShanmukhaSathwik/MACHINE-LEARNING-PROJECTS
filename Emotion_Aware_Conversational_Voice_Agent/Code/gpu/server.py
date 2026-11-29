@@ -5,7 +5,8 @@ server.py - localhost WebSocket server for the live conversation (step 4 of the 
     python gpu/server.py --preset gpu_24gb             (the real agent, built exactly like live_agent_gpu.py --vad)
     options: --host / --port (default: server: in gpu_config.yaml, 127.0.0.1:8765), --allow-remote
 
-Endpoints: GET /health, WebSocket /ws. Loopback only: a host other than 127.0.0.1 / localhost / ::1 is refused
+Endpoints: GET / (the browser page, gpu/web/index.html; step 5), GET /static/* (gpu/web/), GET /health,
+WebSocket /ws. Open http://127.0.0.1:8765/?user=NAME in a browser. Loopback only: a host other than 127.0.0.1 / localhost / ::1 is refused
 unless --allow-remote is given (also when the config file names it).
 
 Protocol on /ws
@@ -45,6 +46,7 @@ import argparse
 import asyncio
 import itertools
 import json
+import mimetypes
 import sys
 import time
 import traceback
@@ -56,8 +58,16 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, WebSocket
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 HERE = Path(__file__).resolve().parent
+WEB_DIR = HERE / "web"
+# Python takes file types from the Windows registry, where .js is sometimes text/plain: browsers then refuse to run
+# the page's ES modules. Set it explicitly.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+NO_STORE = {"Cache-Control": "no-store"}     # an edited page shows up on reload
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import live_agent_gpu  # noqa: E402  (no torch, no model at import time)
@@ -445,6 +455,15 @@ async def serve_connection(state: ServerState, ws):
         state.finishing = False
 
 
+class NoStoreStaticFiles(StaticFiles):
+    """StaticFiles that tells the browser not to cache (the page is edited while the server runs)."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers.update(NO_STORE)
+        return response
+
+
 def create_app(agent, detector, consent, cfg, mode="real", port=None) -> FastAPI:
     """The FastAPI app. agent: LiveAgent or StubAgent; detector: vad_turns.TurnDetector; consent: FileConsent or
     MemoryConsent. port: the port the server listens on (for the allowed origins); default from the config."""
@@ -468,6 +487,12 @@ def create_app(agent, detector, consent, cfg, mode="real", port=None) -> FastAPI
     async def ws_endpoint(ws: WebSocket):
         await serve_connection(state, ws)
 
+    @app.get("/", include_in_schema=False)
+    def index():
+        """The browser page (step 5). It opens /ws on the same host, so its Origin passes the check above."""
+        return FileResponse(WEB_DIR / "index.html", media_type="text/html", headers=NO_STORE)
+
+    app.mount("/static", NoStoreStaticFiles(directory=WEB_DIR), name="static")
     return app
 
 
@@ -512,6 +537,7 @@ def _main(argv=None) -> int:
     shown = f"[{host}]" if ":" in host else host
     print(f"server: {mode} mode, preset {cfg['preset']}, silence_ms {detector.s.silence_ms:.0f}")
     print(f"server: ws://{shown}:{port}/ws   health: http://{shown}:{port}/health   Ctrl+C stops")
+    print(f"server: open http://{shown}:{port}/?user=YOUR_NAME in a browser")
     import uvicorn
 
     uvicorn.run(app, host=host, port=port, log_level="info")
