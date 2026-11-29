@@ -43,3 +43,15 @@ Emotion_Aware_Conversational_Voice_Agent/Code/results/logs/
 
 # Per-user consent records (runtime data written by scripts/safety.py)
 Emotion_Aware_Conversational_Voice_Agent/Code/data/consent.json
+
+# Unrelated local files: decks, drafts, demo videos, personal documents (never commit)
+live demo/
+Claude outputs/
+paper_draft/
+Linkedin Posts/
+*.pptx
+# PDFs: NOT a global *.pdf, which would match tracked project PDFs (Clinical-Trial-Protocol-Extractor/,
+# Research_papers/, Workflow/, and the poster the QR code links to). Only the folders holding local drafts:
+/Emotion_Aware_Conversational_Voice_Agent/MS Form Upload/*.pdf
+/Emotion_Aware_Conversational_Voice_Agent/Research poster/*.pdf
+!/Emotion_Aware_Conversational_Voice_Agent/Research poster/Team-06_Research_Poster.pdf
