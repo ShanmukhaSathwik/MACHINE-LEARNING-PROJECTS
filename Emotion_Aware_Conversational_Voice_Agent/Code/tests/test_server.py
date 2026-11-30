@@ -1114,3 +1114,150 @@ def test_the_page_tells_demo_users_to_use_headphones_and_chrome_or_edge(world):
     for needle in ('type: "stop_speaking"', '"interrupted"', '"done"', '"stopped"', "echo_cancellation",
                    'case "turn_final"', '"agent_stuck"', '"turn_timeout"', "Restart the server"):
         assert needle in app_js, needle
+
+
+# ---------------------------------------------------------------- step 8, stage 1: the "What I remember" messages
+
+def test_ready_lists_the_memory_feature_and_the_stub_facts_can_be_listed_and_deleted(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.01, tone_seconds=0.05))
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["features"] == ["memories"]
+        ws.send_json({"type": "list_memories"})
+        assert until(ws, "memories")[-1]["facts"] == []                 # empty state
+        send_audio(ws, BURST)
+        until(ws, "listening")
+        ws.send_json({"type": "list_memories"})
+        facts = until(ws, "memories")[-1]["facts"]
+        assert [f["fact"] for f in facts] == ["(stub) fact from turn 1"]
+        assert set(facts[0]) == {"memory_id", "fact", "timestamp"}
+        ws.send_json({"type": "delete_memory", "memory_id": facts[0]["memory_id"]})
+        got = until(ws, "memories")
+        assert [m["type"] for m in got if m["type"] in ("memory_deleted", "memories")] == ["memory_deleted", "memories"]
+        deleted = [m for m in got if m["type"] == "memory_deleted"][0]
+        assert deleted == {"type": "memory_deleted", "memory_id": facts[0]["memory_id"], "deleted": True}
+        assert got[-1]["facts"] == []
+        ws.send_json({"type": "delete_memory", "memory_id": facts[0]["memory_id"]})   # already gone
+        assert [m for m in until(ws, "memories") if m["type"] == "memory_deleted"][0]["deleted"] is False
+        for bad in ({"type": "delete_memory"}, {"type": "delete_memory", "memory_id": 7},
+                    {"type": "delete_memory", "memory_id": ""}):
+            ws.send_json(bad)
+            err = until(ws, "error")[-1]
+            assert err["code"] == "bad_message" and "memory_id" in err["message"]
+        leave(w, cm)
+    assert w.agent.facts == {"alice": []} and list(quiet.iterdir()) == []     # nothing written to disk
+
+
+def test_memory_requests_before_the_hello_are_refused_and_nothing_is_read(quiet):
+    w = barge_world(quiet)
+    calls = []
+    w.agent.list_memories = lambda user_id: calls.append(user_id) or []
+    with running(w):
+        with connect(w) as ws:
+            ws.send_json({"type": "list_memories"})
+            got = until(ws, "<close>")
+        assert got[0]["code"] == "hello_required" and got[1]["code"] == CLOSE_POLICY
+    assert calls == []
+
+
+def test_an_agent_without_a_memory_page_offers_no_memory_feature(quiet):
+    class NoMemory(StubAgent):
+        list_memories = None
+
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=NoMemory(consent, sentence_delay=0.01, tone_seconds=0.05))
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["features"] == []
+        ws.send_json({"type": "list_memories"})
+        err = until(ws, "error")[-1]
+        assert err["code"] == "bad_message" and "no memory page" in err["message"]
+        leave(w, cm)
+
+
+def test_memory_requests_wait_behind_a_running_turn_in_the_single_worker(quiet):
+    consent = MemoryConsent()
+    agent = GatedStub(consent, sentence_delay=0.01, tone_seconds=0.05)
+    w = barge_world(quiet, agent=agent)
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        until(ws, "thinking")
+        assert agent.entered.wait(5)
+        ws.send_json({"type": "list_memories"})
+        ws.send_bytes(SYNC)
+        assert types(until(ws, "error")) == ["error"]              # no memories yet: the turn holds the worker
+        agent.gate.set()
+        got = until(ws, "memories")
+        # the list ran in the worker AFTER the turn: it already holds that turn's fact. (The two replies themselves
+        # may reach the socket in either order: each is sent when the event loop resumes its awaiting task.)
+        assert [f["fact"] for f in got[-1]["facts"]] == ["(stub) fact from turn 1"]
+        leave(w, cm)
+
+
+def test_a_deleted_fact_is_never_retrieved_again_with_the_real_chroma_store(tmp_path, monkeypatch):
+    """The real LiveAgent with the real ChromaMemoryManager and the real MiniLM embedder: a fact deleted from the page
+    is gone for retrieval, after a turn, after reopening the store, and over a new connection; another user's fact
+    cannot be deleted."""
+    pytest.importorskip("chromadb")
+    from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+    from memory_manager import ChromaMemoryManager
+    from test_live_agent import World, csm_voice
+
+    ef = DefaultEmbeddingFunction()
+    try:
+        ef(["warm-up"])
+    except Exception as e:  # noqa: BLE001                         # no network and no cached model
+        pytest.skip(f"default MiniLM embedder could not load: {e}")
+    monkeypatch.chdir(tmp_path)
+    store_dir = tmp_path / "vs"
+    world = World(tmp_path)
+    memory = ChromaMemoryManager(store_dir, world.cfg["memory"], embedding_function=ef)
+    query = "My exam on Monday is stressing me out."
+    try:
+        exam = memory.store("alice", "The user has an exam on Monday.", None, {}, 0.5)
+        memory.store("alice", "The user likes pizza.", None, {}, 0.5)
+        chess = memory.store("bob", "The user plays chess.", None, {}, 0.5)
+        assert exam in [h["memory_id"] for h in memory.retrieve_relevant("alice", query, top_k=10)]   # recalled first
+        world.agent.memory = memory
+        world.agent.voice = live_agent_gpu.AgentVoice(csm_voice(tmp_path, []), play=False)
+        world.asr.text = query
+        det = TurnDetector(SETTINGS, CountingProb(), barge_in=STRICT)
+        app = create_app(world.agent, det, FileConsent(world.consent_path), CFG, mode="stub")
+        w = SimpleNamespace(app=app, agent=world.agent, state=app.state.server)
+        with running(w):
+            cm, ws, _ = start_ready(w)
+            ws.send_json({"type": "list_memories"})
+            listed = until(ws, "memories")[-1]["facts"]
+            assert [f["fact"] for f in listed] == ["The user likes pizza.", "The user has an exam on Monday."]
+            ws.send_json({"type": "delete_memory", "memory_id": chess})          # bob's fact: refused
+            assert [m for m in until(ws, "memories") if m["type"] == "memory_deleted"][0]["deleted"] is False
+            ws.send_json({"type": "delete_memory", "memory_id": exam})
+            got = until(ws, "memories")
+            assert [m for m in got if m["type"] == "memory_deleted"][0]["deleted"] is True
+            assert [f["fact"] for f in got[-1]["facts"]] == ["The user likes pizza."]
+            assert exam not in [h["memory_id"] for h in memory.retrieve_relevant("alice", query, top_k=10)]
+            send_audio(ws, BURST)                                     # a turn about the deleted fact
+            assert until(ws, "listening", timeout=30)[-2]["status"] == "ok"
+            leave(w, cm)
+        line = world.log_lines()[-1]                                  # finished on leaving (heard 0, disconnect)
+        assert line["transcript"] == query and exam not in [m["memory_id"] for m in line["retrieved_memories"]]
+        assert [f["fact"] for f in memory.list_user_facts("bob")] == ["The user plays chess."]
+    finally:
+        memory.close()
+    reopened = ChromaMemoryManager(store_dir, world.cfg["memory"], embedding_function=ef)
+    try:
+        assert exam not in [h["memory_id"] for h in reopened.retrieve_relevant("alice", query, top_k=10)]
+        world.agent.memory = reopened                                 # a new connection on the reopened store
+        app2 = create_app(world.agent, TurnDetector(SETTINGS, CountingProb(), barge_in=STRICT),
+                          FileConsent(world.consent_path), CFG, mode="stub")
+        w2 = SimpleNamespace(app=app2, agent=world.agent, state=app2.state.server)
+        with running(w2):
+            cm, ws, _ = start_ready(w2)
+            ws.send_json({"type": "list_memories"})
+            facts = [f["fact"] for f in until(ws, "memories")[-1]["facts"]]
+            leave(w2, cm)
+        assert "The user has an exam on Monday." not in facts and "The user likes pizza." in facts
+    finally:
+        reopened.close()

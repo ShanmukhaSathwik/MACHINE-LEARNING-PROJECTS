@@ -23,9 +23,12 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
                                                      STARTED playing (null = none), S = seconds played
     {"type":"stop_speaking"}                         the Stop button: cancels the reply being spoken (also a crisis
                                                      reply), logged as stop_button
+    {"type":"list_memories"}                         step 8: the hello user's remembered facts -> memories
+    {"type":"delete_memory","memory_id":"..."}       step 8: forget one of them -> memory_deleted, then memories
   Server -> browser (JSON, except the binary frame after each "audio" header)
     ready         {user_id, mode, sample_rate, format, silence_ms, max_turn_seconds, barge_in, barge_in_note,
-                   turn_timeout_seconds}       barge_in_note says why barge-in is off (None when it is on)
+                   turn_timeout_seconds, features}   barge_in_note says why barge-in is off (None when it is on);
+                                               features: what this server offers the page (step 8: "memories")
     listening     after ready and after every turn
     speech_start  {t}
     thinking      {duration, capped, turn_id}  the turn ended; the agent is working (incoming audio is ignored)
@@ -41,12 +44,21 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
                    heard_seconds, heard_estimated, echo_peak_prob, rejected_strict_starts}
                                                what was logged once turn N's playback ended or was cut: reply = only
                                                the sentences that started playing (finish_turn)
+    memories      {facts: [{memory_id, fact, timestamp}]}   the hello user's facts, newest first ([] = none)
+    memory_deleted {memory_id, deleted}        deleted false = not one of this user's facts (or already gone)
     session_end   {reason} after a deletion or a refusal (like vad_loop); the server then closes the connection
     error         {code, message, retry}  codes: origin_refused, busy, hello_required, bad_hello, consent_required,
-                  bad_audio, bad_message, turn_failed, turn_timeout (retry true), agent_stuck (retry false)
+                  bad_audio, bad_message, turn_failed, turn_timeout (retry true), agent_stuck (retry false),
+                  memory_failed (retry true)
   turn_id in thinking / audio / interrupted / turn_final / playback is this connection's turn number (1, 2, ...).
   One turn without interruption: ready, listening, speech_start, thinking, speaking, audio..., turn_result,
   listening, then turn_final (after the browser's playback report, or the estimate below).
+
+Memories (step 8): list_memories / delete_memory run in the single worker (never at the same time as a turn) and
+only ever for the user of this connection's hello: another user's memory_id gives deleted false. They need the
+agent's list_memories / forget (LiveAgent and StubAgent have them; "memories" is in ready.features only then).
+No login: the user is the name the page sends (from its ?user= address). On this localhost demo anyone at the
+computer can open the page with another name and see and delete that name's facts.
 
 Consent (minimal until the consent screen of step 8): the hello must carry "consent": true, else consent_required
 and the connection closes before any audio is read: nothing is processed or stored. Real mode records it with the
@@ -90,6 +102,7 @@ import mimetypes
 import sys
 import time
 import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -241,7 +254,9 @@ class StubAgent:
     against the store it is given (refused without it), like run_turn checks the consent file.
     Step 7, like LiveAgent: cancel (a TurnCancel; checked before the reply and before each sentence, and a clip made
     after the cut is never handed over), defer_finish, finish_turn(...) and pending_turn(user_id). Nothing is written:
-    finished turns are kept in self.finished."""
+    finished turns are kept in self.finished.
+    Step 8: list_memories / forget like LiveAgent's, on in-memory demo facts: every ok turn "remembers" one fact
+    "(stub) fact from turn N" (kept in self.facts only; nothing is written to disk)."""
 
     SENTENCES = ("Hello, this is the stub agent.", "No models are loaded.", "Each sentence has its own tone.")
     SAMPLE_RATE = 24000
@@ -257,6 +272,7 @@ class StubAgent:
         self.callback_seconds = []     # time spent inside each on_audio call
         self.pending = {}              # user_id -> a defer_finish turn waiting for finish_turn
         self.finished = []             # results finish_turn completed (what LiveAgent would log)
+        self.facts = {}                # user_id -> [{memory_id, fact, timestamp}] demo facts, oldest first
 
     def tone(self, i) -> np.ndarray:
         t = np.arange(int(self.tone_seconds * self.SAMPLE_RATE)) / self.SAMPLE_RATE
@@ -292,6 +308,10 @@ class StubAgent:
         rec.update(status="ok", turn_id=self.turns, transcript=f"(stub) heard {np.asarray(y).size / sr:.1f} s of audio",
                    strategy="NEUTRAL", reason="stub agent: canned reply", reply=" ".join(self.sentences),
                    llm_backend="stub", voice_path="stub")
+        fact = {"memory_id": uuid.uuid4().hex, "fact": f"(stub) fact from turn {self.turns}",
+                "timestamp": rec["timestamp"]}
+        self.facts.setdefault(user_id, []).append(fact)
+        rec.update(fact=fact["fact"], stored_memory_id=fact["memory_id"])
         spoken, t_first = [], None
         for i, text in enumerate(self.sentences):
             if self._pause(cancel):
@@ -324,6 +344,19 @@ class StubAgent:
     def pending_turn(self, user_id):
         p = self.pending.get(user_id)
         return p["turn_id"] if p else None
+
+    def list_memories(self, user_id) -> list:
+        check_user_id(user_id)
+        return [dict(f) for f in reversed(self.facts.get(user_id, []))]       # newest first, copies
+
+    def forget(self, user_id, memory_id) -> bool:
+        check_user_id(user_id)
+        mine = self.facts.get(user_id, [])
+        keep = [f for f in mine if f["memory_id"] != memory_id]
+        if len(keep) == len(mine):
+            return False
+        self.facts[user_id] = keep
+        return True
 
     def _finish_pending(self, user_id):
         p = self.pending.get(user_id)
@@ -421,6 +454,7 @@ class Session:
         self.phase = LISTENING
         self.barge_in = False         # decided at the hello (config, strict profile, browser's echo cancellation)
         self.defer = callable(getattr(state.agent, "finish_turn", None))   # cancel + defer_finish + finish_turn
+        self.memories = all(callable(getattr(state.agent, a, None)) for a in ("list_memories", "forget"))   # step 8
         self.gone = False            # the browser disconnected (or a send failed): drop what is left to send
         self.closed = asyncio.Event()
         self.turn_task = None
@@ -584,7 +618,7 @@ class Session:
         self.send({"type": "ready", "user_id": user_id, "mode": self.state.mode, "sample_rate": SAMPLE_RATE,
                    "format": PCM_FORMAT, "silence_ms": s.silence_ms, "max_turn_seconds": s.max_turn_seconds,
                    "barge_in": self.barge_in, "barge_in_note": note,
-                   "turn_timeout_seconds": self.state.turn_timeout})
+                   "turn_timeout_seconds": self.state.turn_timeout, "features": self._features()})
         self.send({"type": "listening"})
         return True
 
@@ -615,11 +649,13 @@ class Session:
             self._on_playback(m)
         elif kind == "stop_speaking":
             self._on_stop()
+        elif kind in ("list_memories", "delete_memory"):
+            self._on_memory_request(kind, m)
         elif kind == "hello":
             self.error("bad_message", "hello was already received on this connection")
         else:
-            self.error("bad_message", f"unknown message type {kind!r} (expected end_of_audio, playback, stop_speaking "
-                                      "or binary audio)")
+            self.error("bad_message", f"unknown message type {kind!r} (expected end_of_audio, playback, stop_speaking, "
+                                      "list_memories, delete_memory or binary audio)")
 
     def _on_audio(self, data):
         if len(data) % 2:
@@ -657,6 +693,46 @@ class Session:
                     continue
                 self._start_turn(ev)
                 return                                 # the rest of this block is ignored like any audio while busy
+
+    # -- step 8: the "What I remember" page --
+
+    def _features(self) -> list:
+        return ["memories"] if self.memories else []
+
+    def _on_memory_request(self, kind, m):
+        if not self.memories:
+            self.error("bad_message", "this agent has no memory page (list_memories / forget)")
+            return
+        if kind == "delete_memory":
+            memory_id = m.get("memory_id")
+            if not isinstance(memory_id, str) or not memory_id or len(memory_id) > 200:
+                self.error("bad_message", 'delete_memory needs {"type":"delete_memory","memory_id":"..."}')
+                return
+        else:
+            memory_id = None
+        agent, user_id = self.state.agent, self.user_id     # only ever the hello's user
+
+        def job():                                          # in the worker: never at the same time as a turn
+            deleted = agent.forget(user_id, memory_id) if memory_id is not None else None
+            return deleted, agent.list_memories(user_id)
+
+        try:
+            fut = self.loop.run_in_executor(self.state.executor, job)
+        except RuntimeError:                                # the executor is shut down (server stopping)
+            return
+        self._spawn(self._send_memories(fut, memory_id))
+
+    async def _send_memories(self, fut, memory_id):
+        try:
+            deleted, facts = await fut
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.error("memory_failed", f"the memory store failed: {type(e).__name__}: {str(e)[:200]}", retry=True)
+            return
+        if memory_id is not None:
+            self.send({"type": "memory_deleted", "memory_id": memory_id, "deleted": bool(deleted)})
+        self.send({"type": "memories", "facts": [{k: f.get(k) for k in ("memory_id", "fact", "timestamp")}
+                                                 for f in facts]})
 
     # -- a turn --
 

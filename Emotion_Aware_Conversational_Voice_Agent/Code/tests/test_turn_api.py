@@ -615,3 +615,40 @@ def test_the_command_line_logs_no_echo_numbers(tmp_path):
     line = w.log_lines()[-1]
     assert set(line) == set(live_agent_gpu.LOG_FIELDS)
     assert line["echo_peak_prob"] is None and line["rejected_strict_starts"] is None
+
+
+# ---------------------------------------------------------------- step 8: the "What I remember" page (agent side)
+
+def _facts(w):
+    ids = {}
+    for user, fact in (("alice", "The user has an exam on Monday."), ("alice", "The user likes pizza."),
+                       ("bob", "The user plays chess.")):
+        ids[fact] = w.memory.store(user, fact, None, {}, 0.5)
+    return ids
+
+
+def test_list_memories_shows_only_this_users_facts_newest_first(tmp_path):
+    w = World(tmp_path)
+    ids = _facts(w)
+    got = w.agent.list_memories("alice")
+    assert [g["fact"] for g in got] == ["The user likes pizza.", "The user has an exam on Monday."]
+    assert all(set(g) == {"memory_id", "fact", "timestamp"} for g in got)     # no mood snapshot, no importance
+    assert ids["The user plays chess."] not in {g["memory_id"] for g in got}
+    assert w.agent.list_memories("carol") == []
+    with pytest.raises(ValueError):
+        w.agent.list_memories("../alice")
+
+
+def test_forget_deletes_only_this_users_fact_and_it_is_never_retrieved_again(tmp_path):
+    w = World(tmp_path)
+    ids = _facts(w)
+    exam = ids["The user has an exam on Monday."]
+    assert [h["memory_id"] for h in w.memory.retrieve_relevant("alice", "my exam on Monday")] == [exam]
+    assert w.agent.forget("alice", ids["The user plays chess."]) is False             # bob's fact: refused
+    assert [f["fact"] for f in w.memory.list_user_facts("bob")] == ["The user plays chess."]
+    assert w.agent.forget("alice", exam) is True
+    assert w.agent.forget("alice", exam) is False                                     # already gone
+    assert w.agent.forget("alice", "") is False and w.agent.forget("alice", None) is False
+    assert w.memory.retrieve_relevant("alice", "my exam on Monday") == []
+    r = turn(w, "My exam on Monday is close.")                                        # a turn that used to recall it
+    assert r["retrieved_memories"] == [] and exam not in w.logger.path_for("alice").read_text(encoding="utf-8")

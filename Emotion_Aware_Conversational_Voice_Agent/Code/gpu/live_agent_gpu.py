@@ -473,6 +473,24 @@ class LiveAgent:
         self._users.pop(user_id, None)
         return report
 
+    # -- the "What I remember" page (step 8 of the web plan) --
+
+    MEMORY_VIEW_KEYS = ("memory_id", "fact", "timestamp")
+
+    def list_memories(self, user_id) -> list:
+        """This user's facts for the page, newest first: [{memory_id, fact, timestamp}] (memory.list_user_facts; no
+        mood snapshot or importance). Never another user's facts."""
+        check_user_id(user_id)
+        return [{k: r.get(k) for k in self.MEMORY_VIEW_KEYS} for r in self.memory.list_user_facts(user_id)]
+
+    def forget(self, user_id, memory_id) -> bool:
+        """Delete one of this user's facts for real (memory.delete). False for an unknown id or another user's
+        fact. A forgotten fact is never retrieved again. The session's conversation history is not changed."""
+        check_user_id(user_id)
+        if not isinstance(memory_id, str) or not memory_id:
+            return False
+        return bool(self.memory.delete(user_id, memory_id))
+
     def _delete_by_voice(self, user_id, st, transcript, play=None, on_audio=None):
         """safety.DELETE_PHRASE -> ask for a spoken yes; the NEXT turn confirms (yes) or cancels (anything else).
         Returns the turn's result for these turns (status "delete", delete_step confirm / done / cancelled), None

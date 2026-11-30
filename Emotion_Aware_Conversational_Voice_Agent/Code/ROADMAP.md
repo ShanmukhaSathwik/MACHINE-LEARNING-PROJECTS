@@ -210,6 +210,7 @@ Sources: `session2_notes.txt`, `session2_terminal.txt`, `results/metrics/llm_dem
 - **"What I remember about you"** page: list facts with a delete button each → `delete(memory_id)` (P4)
 - **"Delete all my data"** button → `reset_user_memory(user_id)` + session logs (P9)
 - **"Why did it answer this way?"** debug panel showing the per-turn state from A2.1 (P1)
+- **Known limitation (accepted for the localhost demo, Live Conversation step 8):** there is no login. The user is the name in the page address (`?user=NAME`), sent in the WebSocket hello; anyone at this computer can open the page with another name and see or delete that name's remembered facts. The server is loopback-only by default (`--allow-remote` needed otherwise). The final README (G) must state this.
 
 ---
 
