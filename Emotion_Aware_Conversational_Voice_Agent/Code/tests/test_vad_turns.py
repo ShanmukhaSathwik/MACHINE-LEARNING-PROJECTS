@@ -24,7 +24,7 @@ import yaml
 import live_agent_gpu
 import vad_turns
 from device import load_config
-from vad_turns import SAMPLE_RATE as SR, WINDOW, TurnDetector, VadEvent, VadSettings
+from vad_turns import SAMPLE_RATE as SR, WINDOW, BargeInSettings, TurnDetector, VadEvent, VadSettings
 
 CODE_DIR = Path(__file__).resolve().parent.parent
 CLIPS = CODE_DIR / "data" / "my_voice_v2"
@@ -184,6 +184,7 @@ def test_int16_input_flush_and_reset():
 
 def test_settings_are_read_from_the_config_file():
     raw = yaml.safe_load((CODE_DIR / "gpu" / "gpu_config.yaml").read_text(encoding="utf-8"))["base"]["vad"]
+    raw = {k: v for k, v in raw.items() if k != "barge_in"}        # step 7's strict profile: its own test below
     assert raw == {"threshold": 0.5, "neg_threshold": 0.35, "silence_ms": 3000, "min_speech_ms": 300,
                    "max_turn_seconds": 60, "preroll_ms": 300}
     for preset in ("smoke_cpu", "gpu_12gb", "gpu_16gb", "gpu_24gb"):
@@ -212,6 +213,180 @@ def test_bad_or_missing_settings_are_refused():
         VadSettings.from_config({**cfg, "vad": {**cfg["vad"], "neg_threshold": 0.7}})
     with pytest.raises(ValueError, match="> 0"):
         VadSettings.from_config({**cfg, "vad": {**cfg["vad"], "max_turn_seconds": 0}})
+
+
+# ---------------------------------------------------------------- barge-in: the strict profile (step 7)
+
+BARGE = BargeInSettings.from_config(load_config("smoke_cpu"))
+
+
+class ProbSeq:
+    """Fake Silero driven by a list: the n-th window gets probs[n] (then 0.02). Feed it zeros or any signal."""
+
+    def __init__(self, probs):
+        self.probs, self.n, self.resets = list(probs), 0, 0
+
+    def __call__(self, x):
+        p = self.probs[self.n] if self.n < len(self.probs) else 0.02
+        self.n += 1
+        return p
+
+    def reset(self):
+        self.resets += 1
+
+
+def strict_detector(probs, profile="strict", **overrides):
+    det = TurnDetector(dataclasses.replace(SETTINGS, **overrides), ProbSeq(probs), barge_in=BARGE)
+    det.set_profile(profile)
+    return det
+
+
+def windows_of(probs):
+    """A signal of len(probs) windows whose samples are their own stream index (so audio slices can be checked)."""
+    return (np.arange(len(probs) * WINDOW, dtype=np.float32) / 1e7)
+
+
+def starts(events):
+    return [e for e in events if e.kind == "speech_start"]
+
+
+def test_barge_in_settings_are_read_from_the_config_file():
+    raw = yaml.safe_load((CODE_DIR / "gpu" / "gpu_config.yaml").read_text(encoding="utf-8"))["base"]["vad"]["barge_in"]
+    assert raw == {"threshold": 0.8, "min_speech_ms": 500, "max_gap_ms": 200}
+    for preset in ("smoke_cpu", "gpu_12gb", "gpu_16gb", "gpu_24gb"):
+        assert dataclasses.asdict(BargeInSettings.from_config(load_config(preset))) == \
+            {"threshold": 0.8, "min_speech_ms": 500.0, "max_gap_ms": 200.0}
+    det = TurnDetector(VadSettings.from_config(load_config("smoke_cpu")), LoudProb(), barge_in=BARGE)
+    assert (det.strict_min_speech_windows, det.max_gap_windows) == (16, 7)     # 500 ms -> 16 windows, 200 ms -> 7
+    assert det.profile == "normal"                                              # strict only when asked for
+
+
+def test_bad_or_missing_barge_in_settings_are_refused():
+    cfg = load_config("smoke_cpu")
+    block = cfg["vad"]["barge_in"]
+    with_block = lambda b: {**cfg, "vad": {**cfg["vad"], "barge_in": b}}       # noqa: E731
+    with pytest.raises(ValueError, match="no vad.barge_in"):
+        BargeInSettings.from_config({**cfg, "vad": {k: v for k, v in cfg["vad"].items() if k != "barge_in"}})
+    with pytest.raises(ValueError, match="missing"):
+        BargeInSettings.from_config(with_block({k: v for k, v in block.items() if k != "max_gap_ms"}))
+    with pytest.raises(ValueError, match="vad.threshold"):
+        BargeInSettings.from_config(with_block({**block, "threshold": 0.4}))   # looser than the normal 0.5
+    with pytest.raises(ValueError, match="vad.threshold"):
+        BargeInSettings.from_config(with_block({**block, "threshold": 1.0}))
+    with pytest.raises(ValueError, match="> 0"):
+        BargeInSettings.from_config(with_block({**block, "min_speech_ms": 0}))
+    with pytest.raises(ValueError, match="> 0"):
+        BargeInSettings.from_config(with_block({**block, "max_gap_ms": -5}))
+    assert tuple(dataclasses.asdict(VadSettings.from_config(cfg))) == vad_turns.CONFIG_KEYS   # normal: block ignored
+
+
+def test_set_profile_refuses_unknown_names_and_strict_without_settings():
+    with pytest.raises(ValueError, match="needs barge_in"):
+        detector().set_profile("strict")
+    det = strict_detector([], profile="normal")
+    with pytest.raises(ValueError, match="profile must be"):
+        det.set_profile("loud")
+    det.set_profile("strict")
+    assert det.profile == "strict"
+
+
+def test_echo_between_the_two_thresholds_interrupts_only_in_the_normal_profile():
+    echo = [0.6] * 94                                                           # 3 s at p = 0.6
+    assert strict_detector(echo).feed(np.zeros(94 * WINDOW, dtype=np.float32)) == []
+    normal = strict_detector(echo, profile="normal").feed(np.zeros(94 * WINDOW, dtype=np.float32))
+    assert [e.kind for e in normal] == ["speech_start"] and normal[0].profile == "normal"
+
+
+@pytest.mark.parametrize("n_windows, started", [(13, False), (15, False), (16, True), (20, True)])
+def test_strict_needs_min_speech_ms_of_confident_speech(n_windows, started):
+    probs = [0.02] * 10 + [0.9] * n_windows + [0.02] * 10                       # 13 = 416 ms, 15 = 480, 16 = 512
+    events = strict_detector(probs).feed(np.zeros(len(probs) * WINDOW, dtype=np.float32))
+    assert len(starts(events)) == int(started)
+    if started:
+        ev = starts(events)[0]
+        assert ev.profile == "strict"
+        assert ev.start == pytest.approx(10 * WINDOW / SR)                       # first speech window
+        assert ev.t == pytest.approx((10 + 16) * WINDOW / SR)                    # decided at the 16th one
+
+
+def test_scattered_spikes_with_gaps_of_max_gap_ms_never_add_up_in_strict():
+    # 3 confident windows, then 7 quiet ones (224 ms >= max_gap_ms), ten times: 30 speech windows in all
+    probs = ([0.9] * 3 + [0.1] * 7) * 10
+    det = strict_detector(probs)
+    assert det.feed(np.zeros(len(probs) * WINDOW, dtype=np.float32)) == []
+    assert det.take_stats()["rejected_candidates"] == 10
+    # the normal profile has no gap rule: the same spikes start a turn (that is what the strict rule prevents)
+    normal = strict_detector(probs, profile="normal").feed(np.zeros(len(probs) * WINDOW, dtype=np.float32))
+    assert len(starts(normal)) == 1
+
+
+def test_gaps_shorter_than_max_gap_ms_are_tolerated_and_in_between_windows_count_as_gap():
+    short_gaps = ([0.9] * 4 + [0.1] * 6) * 4 + [0.02] * 10                      # 192 ms gaps: 16 speech windows
+    assert len(starts(strict_detector(short_gaps).feed(np.zeros(len(short_gaps) * WINDOW, dtype=np.float32)))) == 1
+    hum_gaps = ([0.9] * 4 + [0.6] * 7) * 4 + [0.02] * 10                        # 0.6 is not speech in strict
+    det = strict_detector(hum_gaps)
+    assert starts(det.feed(np.zeros(len(hum_gaps) * WINDOW, dtype=np.float32))) == []
+    assert det.take_stats()["rejected_candidates"] == 4
+
+
+def test_set_profile_does_not_reset_so_the_barge_in_turn_keeps_its_preroll_and_first_words():
+    # 20 quiet windows (the pre-roll comes from these), 16 confident (barge-in), then talk on at p = 0.6 (speech by
+    # the normal rules), then 800 ms of silence ends the turn
+    probs = [0.02] * 20 + [0.9] * 16 + [0.6] * 10 + [0.02] * 30
+    y = windows_of(probs)
+    det = strict_detector(probs)
+    first = det.feed(y[:36 * WINDOW])
+    assert [e.kind for e in first] == ["speech_start"] and first[0].profile == "strict"
+    pos, resets = det.pos, det.prob_fn.resets
+    det.set_profile("normal")                                                   # what the server does next
+    assert (det.pos, det.state, det.prob_fn.resets) == (pos, "speech", resets)  # nothing was reset
+    turn = ends(det.feed(y[36 * WINDOW:]))
+    assert len(turn) == 1
+    ev = turn[0]
+    assert ev.start == pytest.approx(20 * WINDOW / SR)
+    assert ev.audio_start == pytest.approx(20 * WINDOW / SR - 0.300)            # 300 ms pre-roll kept
+    assert ev.end == pytest.approx(46 * WINDOW / SR + 0.300)                    # the 0.6 windows are speech now
+    assert np.array_equal(ev.audio, y[at(20 * WINDOW / SR - 0.300):at(46 * WINDOW / SR + 0.300)])
+
+
+def test_a_started_turn_ends_by_the_normal_rules_even_if_the_profile_stays_strict():
+    probs = [0.9] * 16 + [0.6] * 10 + [0.4] * 40 + [0.02] * 25 + [0.02] * 10
+    det = strict_detector(probs)                                                # never switched back
+    events = det.feed(np.zeros(len(probs) * WINDOW, dtype=np.float32))
+    assert [e.kind for e in events] == ["speech_start", "turn_end"]
+    # 0.6 extends speech (normal threshold 0.5), 0.4 is in between (no pause), then 25 windows = 800 ms of silence
+    assert events[1].t == pytest.approx((16 + 10 + 40 + 25) * WINDOW / SR)
+    assert events[1].speech_seconds == pytest.approx(26 * WINDOW / SR)
+
+
+def test_with_barge_in_settings_the_normal_profile_behaves_exactly_as_before():
+    y = cat(sil(500), tone(900), sil(400), tone(700), sil(1500), tone(100), sil(900), tone(2000), sil(1000))
+    old = run(detector(), y)
+    new = run(TurnDetector(SETTINGS, LoudProb(), barge_in=BARGE), y)
+    assert [(e.kind, e.t, e.start, e.capped, e.profile) for e in new] == \
+        [(e.kind, e.t, e.start, e.capped, e.profile) for e in old]
+    assert all(np.array_equal(a.audio, b.audio) for a, b in zip(ends(new), ends(old)))
+
+
+def test_take_stats_reports_and_clears_the_peak_and_reset_goes_back_to_normal():
+    det = strict_detector([0.3, 0.7, 0.5] + [0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
+    assert det.take_stats() == {"peak_prob": None, "rejected_candidates": 0}    # no window yet
+    det.feed(np.zeros(3 * WINDOW, dtype=np.float32))
+    assert det.take_stats() == {"peak_prob": 0.7, "rejected_candidates": 0}
+    assert det.take_stats() == {"peak_prob": None, "rejected_candidates": 0}    # cleared
+    det.feed(np.zeros(8 * WINDOW, dtype=np.float32))                            # one strict candidate, dropped
+    assert det.take_stats() == {"peak_prob": 0.9, "rejected_candidates": 1}
+    det.feed(np.zeros(WINDOW, dtype=np.float32))
+    det.reset()
+    assert det.profile == "normal" and det.take_stats() == {"peak_prob": None, "rejected_candidates": 0}
+
+
+def test_build_vad_detector_gives_the_strict_profile_from_the_preset(monkeypatch):
+    monkeypatch.setattr(vad_turns, "load_silero", lambda: LoudProb())
+    det = live_agent_gpu.build_vad_detector("smoke_cpu")
+    assert det.b == BARGE and det.s == VadSettings.from_config(load_config("smoke_cpu"))
+    det.set_profile("strict")
+    assert det.profile == "strict"
 
 
 # ---------------------------------------------------------------- real Silero

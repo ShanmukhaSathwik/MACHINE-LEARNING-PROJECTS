@@ -53,6 +53,13 @@ base:
     min_speech_ms: 300       # speech shorter than this (a cough, a click) never starts a turn
     max_turn_seconds: 60     # a turn is force-ended at this length and flagged as capped
     preroll_ms: 300          # audio kept from just before speech starts (and just after it ends), so no word is clipped
+    # Stricter rules used only while the agent's own voice is playing (barge-in, gpu/server.py), so echo of that
+    # voice, a cough or an "mm-hm" does not interrupt it. They change only how a turn STARTS; once you are talking,
+    # silence_ms and max_turn_seconds above decide when the turn ends. Starting values, to be tuned by ear.
+    barge_in:
+      threshold: 0.8         # a window counts as speech only at or above this probability (normal: 0.5 above)
+      min_speech_ms: 500     # this much speech before the agent is interrupted (normal: 300 above)
+      max_gap_ms: 200        # a gap of this much non-speech before min_speech_ms is reached starts the count over
 
   # Localhost WebSocket server for the live conversation (gpu/server.py; step 4 of the web plan).
   # Loopback only: gpu/server.py refuses any other host unless it is started with --allow-remote.

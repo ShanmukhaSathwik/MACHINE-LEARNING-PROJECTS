@@ -15,6 +15,19 @@ p < vad.neg_threshold; a window in between counts as neither (it neither starts 
 
 Settings: the vad: block of gpu/gpu_config.yaml (VadSettings.from_config; a missing key is an error).
 
+Barge-in profile (step 7 of the web plan): TurnDetector(settings, prob_fn, barge_in=BargeInSettings) also has a
+"strict" profile for while the agent's own voice is playing (gpu/server.py), so echo, a cough or an "mm-hm" does not
+interrupt it. set_profile("strict" | "normal") only changes the rules; it never resets the detector, so the speech
+that started a barge-in (and its pre-roll) stays in the turn. reset() forgets everything and goes back to "normal".
+Strict rules change only how a turn STARTS:
+    a window is speech at p >= vad.barge_in.threshold (not vad.threshold)
+    vad.barge_in.min_speech_ms of speech is needed (not vad.min_speech_ms)
+    while a candidate has not reached that, a run of non-speech windows (silence or in between) of
+    vad.barge_in.max_gap_ms drops it (the count starts over), so scattered echo spikes never add up
+Once a turn has started, it ends by the normal rules (vad.silence_ms, vad.max_turn_seconds) in either profile.
+speech_start carries profile="strict" when it was decided under the strict rules. take_stats() returns and clears
+the highest speech probability seen and the strict candidates dropped (the server logs them as echo diagnostics).
+
 This module imports no torch, no sounddevice and nothing from gpu/ at import time:
     load_silero()  imports torch + silero_vad (silero_vad sets torch's global thread count to 1 when imported; the
                    count is saved before the import and restored after it, so the other CPU models keep theirs)
@@ -37,7 +50,9 @@ SAMPLE_RATE = 16000
 WINDOW = 512                                   # Silero VAD's fixed window at 16 kHz
 WINDOW_MS = 1000.0 * WINDOW / SAMPLE_RATE      # 32 ms
 CONFIG_KEYS = ("threshold", "neg_threshold", "silence_ms", "min_speech_ms", "max_turn_seconds", "preroll_ms")
+BARGE_IN_KEYS = ("threshold", "min_speech_ms", "max_gap_ms")
 IDLE, CANDIDATE, SPEECH = "idle", "candidate", "speech"
+NORMAL, STRICT = "normal", "strict"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -74,13 +89,41 @@ class VadSettings:
         return max(1, math.ceil(ms / WINDOW_MS - 1e-9))
 
 
+@dataclass(frozen=True)
+class BargeInSettings:
+    """The strict profile: the vad.barge_in: block (used only while the agent's voice is playing)."""
+    threshold: float          # a window counts as speech at or above this probability (strict)
+    min_speech_ms: float      # this much speech is needed before a barge-in starts
+    max_gap_ms: float         # a candidate is dropped after this much non-speech in a row
+
+    @classmethod
+    def from_config(cls, cfg) -> "BargeInSettings":
+        """From vad.barge_in of a loaded config. Every key is required; the strict threshold must be at least
+        vad.threshold (it is the stricter of the two) and below 1."""
+        vad = (cfg or {}).get("vad")
+        block = vad.get("barge_in") if isinstance(vad, dict) else None
+        if not isinstance(block, dict):
+            raise ValueError("config has no vad.barge_in: block (see base.vad.barge_in in gpu/gpu_config.yaml)")
+        missing = [k for k in BARGE_IN_KEYS if k not in block]
+        if missing:
+            raise ValueError(f"vad.barge_in config is missing {missing} (see base.vad.barge_in in gpu/gpu_config.yaml)")
+        b = cls(**{k: float(block[k]) for k in BARGE_IN_KEYS})
+        normal = float(vad.get("threshold", 0.0))
+        if not normal <= b.threshold < 1.0:
+            raise ValueError(f"vad.barge_in: need vad.threshold ({normal}) <= threshold < 1, got {b.threshold}")
+        if b.min_speech_ms <= 0 or b.max_gap_ms <= 0:
+            raise ValueError("vad.barge_in: min_speech_ms and max_gap_ms must be > 0")
+        return b
+
+
 @dataclass
 class VadEvent:
     """kind "speech_start" or "turn_end". Times are seconds of stream time (audio fed since the last reset).
     t       when the event was decided (end of the window that decided it)
     start   first speech window of the turn
     turn_end only: audio (float32, 16 kHz, pre-roll included), audio_start (stream time of audio[0]),
-                   end (stream time where audio stops), capped, speech_seconds (windows scored as speech)."""
+                   end (stream time where audio stops), capped, speech_seconds (windows scored as speech).
+    profile "strict" on a speech_start decided under the barge-in rules, else "normal"."""
     kind: str
     t: float
     start: float
@@ -89,6 +132,7 @@ class VadEvent:
     end: "float | None" = None
     capped: bool = False
     speech_seconds: "float | None" = None
+    profile: str = NORMAL
 
     @property
     def duration(self) -> "float | None":
@@ -110,23 +154,47 @@ def _as_float32(samples) -> np.ndarray:
 
 
 class TurnDetector:
-    """Streaming turn detector. feed(samples) -> [VadEvent]; flush() ends a turn in progress; reset() starts over."""
+    """Streaming turn detector. feed(samples) -> [VadEvent]; flush() ends a turn in progress; reset() starts over.
+    barge_in: BargeInSettings for the strict profile (set_profile("strict")); None = normal profile only."""
 
-    def __init__(self, settings: VadSettings, prob_fn):
+    def __init__(self, settings: VadSettings, prob_fn, barge_in: "BargeInSettings | None" = None):
         self.s = settings
+        self.b = barge_in
         self.prob_fn = prob_fn
         self.silence_windows = settings.windows(settings.silence_ms)
         self.min_speech_windows = settings.windows(settings.min_speech_ms)
         self.preroll_samples = int(round(settings.preroll_ms * SAMPLE_RATE / 1000))
         self.max_turn_samples = int(round(settings.max_turn_seconds * SAMPLE_RATE))
+        if barge_in is not None:
+            self.strict_min_speech_windows = settings.windows(barge_in.min_speech_ms)
+            self.max_gap_windows = settings.windows(barge_in.max_gap_ms)
         self.reset()
 
     # -- state --
 
+    def set_profile(self, profile):
+        """"strict" (barge-in rules, needs barge_in settings) or "normal". Changes the rules only: nothing is reset,
+        so a turn being collected (and its pre-roll) carries on under the new rules."""
+        if profile not in (NORMAL, STRICT):
+            raise ValueError(f"profile must be {NORMAL!r} or {STRICT!r}, got {profile!r}")
+        if profile == STRICT and self.b is None:
+            raise ValueError("strict profile needs barge_in settings (TurnDetector(..., barge_in=BargeInSettings))")
+        self.profile = profile
+
+    def take_stats(self) -> dict:
+        """{"peak_prob": highest speech probability since the last call (None if no window), "rejected_candidates":
+        strict candidates dropped since the last call}; both are cleared."""
+        out = {"peak_prob": None if self._peak is None else round(self._peak, 4), "rejected_candidates": self._rejected}
+        self._peak, self._rejected = None, 0
+        return out
+
     def reset(self):
-        """Forget everything (state, buffers, stream clock) and reset prob_fn's own state if it has one."""
+        """Forget everything (state, buffers, stream clock, stats) and reset prob_fn's own state if it has one.
+        The profile goes back to "normal"."""
         if hasattr(self.prob_fn, "reset"):
             self.prob_fn.reset()
+        self.profile = NORMAL
+        self._peak, self._rejected = None, 0
         self.state = IDLE
         self.pos = 0                                   # stream samples processed (whole windows)
         self._buf = np.zeros(0, dtype=np.float32)      # samples not yet making a whole window
@@ -139,6 +207,7 @@ class TurnDetector:
         self._start = None                              # stream sample of the first speech window
         self._speech = 0                                # windows scored as speech
         self._silence_run = 0                           # silence windows in a row
+        self._gap_run = 0                               # non-speech windows in a row (strict candidates only)
         self._last_speech = 0                           # windows up to and including the last speech window
 
     @property
@@ -172,7 +241,10 @@ class TurnDetector:
     def _window(self, x) -> list:
         p = float(self.prob_fn(x))
         self.pos += WINDOW
-        is_speech, is_silence = p >= self.s.threshold, p < self.s.neg_threshold
+        self._peak = p if self._peak is None else max(self._peak, p)
+        strict = self.profile == STRICT and self.state != SPEECH     # strict rules only decide whether a turn starts
+        is_speech = p >= (self.b.threshold if strict else self.s.threshold)
+        is_silence = p < self.s.neg_threshold
 
         if self.state == IDLE:
             if is_speech:
@@ -180,7 +252,8 @@ class TurnDetector:
                 self._pre = self._history[-self.preroll_samples:] if self.preroll_samples else self._pre
                 self._start = self.pos - WINDOW
                 self._wins, self._speech, self._silence_run, self._last_speech = [x.copy()], 1, 0, 1
-                return self._promote_if_ready()
+                self._gap_run = 0
+                return self._promote_if_ready(strict)
             self._remember(x)
             return []
 
@@ -188,15 +261,21 @@ class TurnDetector:
         if is_speech:
             self._speech += 1
             self._silence_run = 0
+            self._gap_run = 0
             self._last_speech = len(self._wins)
-        elif is_silence:
-            self._silence_run += 1
+        else:
+            self._gap_run += 1
+            if is_silence:
+                self._silence_run += 1
 
         if self.state == CANDIDATE:
-            if self._silence_run >= self.silence_windows or self._turn_samples() >= self.max_turn_samples:
+            if (self._silence_run >= self.silence_windows or self._turn_samples() >= self.max_turn_samples
+                    or (strict and self._gap_run >= self.max_gap_windows)):
+                if strict:
+                    self._rejected += 1
                 self._to_idle(np.concatenate([self._pre, *self._wins]))      # a short burst: ignored
                 return []
-            return self._promote_if_ready()
+            return self._promote_if_ready(strict)
 
         # SPEECH
         if self._silence_run >= self.silence_windows:
@@ -208,11 +287,12 @@ class TurnDetector:
     def _turn_samples(self) -> int:
         return len(self._wins) * WINDOW
 
-    def _promote_if_ready(self) -> list:
-        if self._speech < self.min_speech_windows:
+    def _promote_if_ready(self, strict=False) -> list:
+        if self._speech < (self.strict_min_speech_windows if strict else self.min_speech_windows):
             return []
         self.state = SPEECH
-        return [VadEvent("speech_start", t=self.pos / SAMPLE_RATE, start=self._start / SAMPLE_RATE)]
+        return [VadEvent("speech_start", t=self.pos / SAMPLE_RATE, start=self._start / SAMPLE_RATE,
+                         profile=STRICT if strict else NORMAL)]
 
     def _remember(self, x):
         if self.preroll_samples:

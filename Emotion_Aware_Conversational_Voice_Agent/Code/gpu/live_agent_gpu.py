@@ -667,13 +667,15 @@ def load_real_parts(preset=None, play=True, with_memory=True):
 
 
 def build_vad_detector(preset=None):
-    """The hands-free turn detector: the preset's vad.* settings + Silero VAD (gpu/vad_turns.py). Small and fast, so
-    callers build it before the big models (a missing silero-vad fails early). Raises ValueError / ImportError /
-    RuntimeError / OSError. Used by --vad and by gpu/server.py."""
+    """The hands-free turn detector: the preset's vad.* settings (vad.barge_in = the strict profile) + Silero VAD
+    (gpu/vad_turns.py). Small and fast, so callers build it before the big models (a missing silero-vad fails early).
+    Raises ValueError / ImportError / RuntimeError / OSError. Used by --vad and by gpu/server.py."""
     import vad_turns
     from device import load_config
 
-    return vad_turns.TurnDetector(vad_turns.VadSettings.from_config(load_config(preset)), vad_turns.load_silero())
+    cfg = load_config(preset)
+    settings, barge_in = vad_turns.VadSettings.from_config(cfg), vad_turns.BargeInSettings.from_config(cfg)
+    return vad_turns.TurnDetector(settings, vad_turns.load_silero(), barge_in=barge_in)
 
 
 def build_live_agent(preset=None, play=True):
