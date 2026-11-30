@@ -506,6 +506,7 @@ def test_a_foreign_origin_is_refused_before_the_hello_is_read(world, origin):
 
 def test_host_and_port_come_from_the_config_file_and_default_to_loopback():
     raw = yaml.safe_load((CODE_DIR / "gpu" / "gpu_config.yaml").read_text(encoding="utf-8"))["base"]["server"]
+    raw = {k: raw[k] for k in ("host", "port")}           # step 7's session keys: their own test below
     assert raw == {"host": "127.0.0.1", "port": 8765}
     for preset in ("smoke_cpu", "gpu_12gb", "gpu_16gb", "gpu_24gb"):
         assert resolve_bind(load_config(preset)) == ("127.0.0.1", 8765)
@@ -699,3 +700,337 @@ def test_turn_result_never_carries_latency_even_when_run_turn_returns_it(tmp_pat
         until(ws, "listening")
         leave(w, cm)
     assert "latency" not in server.TURN_RESULT_KEYS
+
+
+# ---------------------------------------------------------------- step 7: barge-in, Stop, turn timeout, watchdog
+
+import copy  # noqa: E402
+
+from server import SessionSettings  # noqa: E402
+from vad_turns import BargeInSettings  # noqa: E402
+
+STRICT = BargeInSettings(threshold=0.8, min_speech_ms=96.0, max_gap_ms=200.0)   # fast for the tests
+SPEECH = pcm(0.3, loud=True)                                                     # 300 ms of "speech"
+
+
+def barge_world(tmp_path, agent=None, barge_in=True, timeout=None, grace=None, report_wait_ms=None, strict=True):
+    consent = MemoryConsent()
+    agent = agent or StubAgent(consent, sentence_delay=0.4, tone_seconds=1.0)
+    agent.consent = consent
+    prob = CountingProb()
+    det = TurnDetector(SETTINGS, prob, barge_in=STRICT if strict else None)
+    cfg = copy.deepcopy(CFG)
+    cfg["server"]["barge_in"] = barge_in
+    if grace is not None:
+        cfg["server"]["stuck_grace_seconds"] = grace
+    if report_wait_ms is not None:
+        cfg["server"]["playback_report_wait_ms"] = report_wait_ms
+    app = create_app(agent, det, consent, cfg, mode="stub")
+    state = app.state.server
+    if timeout is not None:
+        state.turn_timeout = timeout
+    return SimpleNamespace(app=app, agent=agent, consent=consent, prob=prob, det=det, state=state, tmp=tmp_path)
+
+
+@pytest.fixture
+def quiet(tmp_path, monkeypatch):
+    """No file is touched: the safety module's file functions fail the test if called."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(live_agent_gpu.safety_module, "record_consent", no_files)
+    monkeypatch.setattr(live_agent_gpu.safety_module, "consent_given", no_files)
+    return tmp_path
+
+
+def start_ready(w, user="alice", **hello):
+    cm = connect(w)
+    ws = cm.__enter__()
+    ws.send_json({"type": "hello", "user_id": user, "consent": True, **hello})
+    got = until(ws, "listening")
+    assert types(got) == ["ready", "listening"], got
+    return cm, ws, got[0]
+
+
+def audio_of(msgs, n):
+    return [m for m in msgs if m["type"] == "audio" and m.get("turn_id") == n]
+
+
+def finals(msgs, n=None):
+    return [m for m in msgs if m["type"] == "turn_final" and (n is None or m["turn_id"] == n)]
+
+
+def alive_threads():
+    return {t for t in threading.enumerate() if t.is_alive()}
+
+
+class GateStub(StubAgent):
+    """run_turn waits for gate.set() first, and IGNORES the cancel (like a worker stuck inside one model call)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.gate, self.entered = threading.Event(), threading.Event()
+
+    def run_turn(self, *a, cancel=None, **k):
+        self.entered.set()
+        assert self.gate.wait(30), "gate never opened"
+        return super().run_turn(*a, **k)                    # no cancel: it makes its audio regardless
+
+
+class CrisisStub(StubAgent):
+    """A crisis reply: protected from voice, like LiveAgent's crisis path."""
+
+    def run_turn(self, *a, cancel=None, **k):
+        if cancel is not None:
+            cancel.protect_from_voice()
+        return super().run_turn(*a, cancel=cancel, **k)
+
+
+def test_session_settings_come_from_the_config_file():
+    raw = yaml.safe_load((CODE_DIR / "gpu" / "gpu_config.yaml").read_text(encoding="utf-8"))["base"]["server"]
+    assert {k: raw[k] for k in server.SESSION_KEYS} == {
+        "barge_in": True, "turn_timeout_seconds": 90, "stub_turn_timeout_seconds": 20, "stuck_grace_seconds": 30,
+        "playback_report_wait_ms": 500}
+    for preset, timeout in (("smoke_cpu", 300.0), ("gpu_12gb", 90.0), ("gpu_16gb", 90.0), ("gpu_24gb", 90.0)):
+        s = SessionSettings.from_config(load_config(preset))
+        assert s.turn_timeout("real") == timeout and s.turn_timeout("stub") == 20.0 and s.barge_in is True
+    cfg = copy.deepcopy(CFG)
+    del cfg["server"]["stuck_grace_seconds"]
+    with pytest.raises(ValueError, match="missing"):
+        SessionSettings.from_config(cfg)
+    cfg = copy.deepcopy(CFG)
+    cfg["server"]["barge_in"] = "yes"
+    with pytest.raises(ValueError, match="true or false"):
+        SessionSettings.from_config(cfg)
+    cfg = copy.deepcopy(CFG)
+    cfg["server"]["turn_timeout_seconds"] = 0
+    with pytest.raises(ValueError, match="> 0"):
+        SessionSettings.from_config(cfg)
+
+
+def test_ready_says_whether_barge_in_is_on_and_why_not(quiet):
+    for kwargs, hello, on, why in (({}, {}, True, None),
+                                   ({}, {"echo_cancellation": True}, True, None),
+                                   ({}, {"echo_cancellation": False}, False, "echo cancellation"),
+                                   ({"barge_in": False}, {}, False, "server.barge_in"),
+                                   ({"strict": False}, {}, False, "strict profile")):
+        w = barge_world(quiet, **kwargs)
+        with running(w):
+            cm, ws, ready = start_ready(w, **hello)
+            assert ready["barge_in"] is on and ready["turn_timeout_seconds"] == 20.0
+            assert (ready["barge_in_note"] is None) if on else (why in ready["barge_in_note"])
+            leave(w, cm)
+
+
+def test_speech_while_the_agent_speaks_interrupts_it_and_starts_the_next_turn(quiet):
+    w = barge_world(quiet)
+    before = alive_threads()
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        got = until(ws, "<bytes>")
+        assert types(got) == ["speech_start", "thinking", "speaking", "audio", "<bytes>"]
+        assert got[1]["turn_id"] == 1 and got[3]["turn_id"] == 1 and got[3]["seq"] == 0
+        send_audio(ws, SPEECH)                                     # the user talks over sentence 1
+        cut = until(ws, "speech_start")
+        assert types(cut) == ["interrupted", "speech_start"]       # interrupted first, then speech_start
+        assert cut[0]["turn_id"] == 1 and cut[0]["reason"] == "barge_in" and cut[0]["t"] == cut[1]["t"]
+        ws.send_json({"type": "playback", "turn_id": 1, "state": "interrupted", "heard_seq": 0,
+                      "heard_seconds": 0.4})
+        send_audio(ws, pcm(0.6))                                   # a pause ends the new turn
+        rest = until(ws, "listening", timeout=15)
+        assert audio_of(rest, 1) == []                             # nothing more of turn 1 after interrupted
+        assert [m["seq"] for m in audio_of(rest, 2)] == [0, 1, 2]  # the next turn starts at seq 0 and finishes
+        thinking = [m for m in rest if m["type"] == "thinking"]
+        assert [m["turn_id"] for m in thinking] == [2]
+        assert 0.3 <= thinking[0]["duration"] < 1.0                # its first words (and pre-roll) were kept
+        results = [m for m in rest if m["type"] == "turn_result"]
+        assert [r["reply"] for r in results] == [StubAgent.SENTENCES[0], " ".join(StubAgent.SENTENCES)]
+        final = finals(rest, 1)
+        assert len(final) == 1 and final[0]["interrupted"] is True and final[0]["interrupt_reason"] == "barge_in"
+        assert (final[0]["reply"], final[0]["sentences_heard"], final[0]["sentences_generated"],
+                final[0]["heard_seconds"], final[0]["heard_estimated"]) == (StubAgent.SENTENCES[0], 1, 1, 0.4, False)
+        assert w.agent.finished[0]["reply"] == StubAgent.SENTENCES[0]
+        leave(w, cm)
+    wait_for(lambda: alive_threads() <= before)                    # no thread left behind
+
+
+def test_without_a_playback_report_the_heard_count_is_estimated_and_flagged(quiet):
+    w = barge_world(quiet, report_wait_ms=100)
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        until(ws, "<bytes>")
+        send_audio(ws, SPEECH)
+        until(ws, "speech_start")
+        final = finals(until(ws, "turn_final"), 1)[0]              # no report: estimated after 100 ms
+        assert final["heard_estimated"] is True and final["sentences_heard"] == 1 and final["interrupted"] is True
+        assert 0 <= final["heard_seconds"] <= 1.0
+        leave(w, cm)
+
+
+def test_an_uninterrupted_reply_keeps_the_old_order_then_turn_final_with_echo_stats(quiet, capsys):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.02, tone_seconds=0.1))
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        got = until(ws, "listening")
+        assert types(got) == ["speech_start", "thinking", "speaking", "audio", "<bytes>", "audio", "<bytes>",
+                              "audio", "<bytes>", "turn_result", "listening"]      # unchanged
+        calls = w.prob.calls
+        send_audio(ws, pcm(0.2))                                   # room noise while the reply plays: heard (strict)
+        ws.send_bytes(SYNC)
+        assert types(until(ws, "error")) == ["error"]
+        assert w.prob.calls > calls
+        ws.send_json({"type": "playback", "turn_id": 1, "state": "done", "heard_seq": 2, "heard_seconds": 0.3})
+        final = until(ws, "turn_final")[-1]
+        assert final["interrupted"] is False and final["sentences_heard"] == 3 and final["heard_estimated"] is False
+        assert final["reply"] == " ".join(StubAgent.SENTENCES)
+        assert final["echo_peak_prob"] == 0.0 and final["rejected_strict_starts"] == 0
+        assert "echo_peak_prob 0.0" in capsys.readouterr().err
+        send_audio(ws, BURST)                                      # listening normally again
+        assert types(until(ws, "listening"))[:2] == ["speech_start", "thinking"]
+        leave(w, cm)
+
+
+def test_an_old_client_that_never_reports_gets_the_same_order_and_an_estimated_turn_final(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.02, tone_seconds=0.1))
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        assert types(until(ws, "listening"))[-2:] == ["turn_result", "listening"]
+        final = until(ws, "turn_final", timeout=5)[-1]             # after first send + 0.3 s + 1 s
+        assert final["heard_estimated"] is True and final["sentences_heard"] == 3 and final["interrupted"] is False
+        leave(w, cm)
+
+
+def test_barge_in_off_ignores_speech_while_the_agent_speaks_as_before(quiet):
+    w = barge_world(quiet, barge_in=False)
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["barge_in"] is False
+        send_audio(ws, BURST)
+        until(ws, "<bytes>")
+        calls = w.prob.calls
+        send_audio(ws, SPEECH + SPEECH)                            # loud speech over the reply
+        ws.send_bytes(SYNC)
+        assert types(until(ws, "error")) == ["error"]
+        assert w.prob.calls == calls                               # never reached the detector
+        got = until(ws, "listening", timeout=10)
+        assert "interrupted" not in types(got) and len(audio_of(got, 1)) == 2   # all three sentences played
+        leave(w, cm)
+
+
+def test_echo_cancellation_off_in_the_browser_turns_barge_in_off(quiet):
+    w = barge_world(quiet)
+    with running(w):
+        cm, ws, ready = start_ready(w, echo_cancellation=False)
+        assert ready["barge_in"] is False and "headphones" in ready["barge_in_note"]
+        send_audio(ws, BURST)
+        until(ws, "<bytes>")
+        calls = w.prob.calls
+        send_audio(ws, SPEECH + SPEECH)
+        ws.send_bytes(SYNC)
+        until(ws, "error")
+        assert w.prob.calls == calls
+        assert "interrupted" not in types(until(ws, "listening", timeout=10))
+        leave(w, cm)
+
+
+def test_a_crisis_reply_ignores_voice_but_the_stop_button_cuts_it(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=CrisisStub(consent, sentence_delay=0.4, tone_seconds=1.0), report_wait_ms=100)
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["barge_in"] is True
+        send_audio(ws, BURST)
+        until(ws, "<bytes>")
+        calls = w.prob.calls
+        send_audio(ws, SPEECH + SPEECH)                            # talking over the helpline text
+        ws.send_bytes(SYNC)
+        assert types(until(ws, "error")) == ["error"]               # no interrupted: voice cannot cut it
+        assert w.prob.calls == calls
+        ws.send_json({"type": "stop_speaking"})
+        got = until(ws, "turn_final", timeout=10)
+        stop = [m for m in got if m["type"] == "interrupted"]
+        assert len(stop) == 1 and stop[0]["reason"] == "stop_button" and stop[0]["turn_id"] == 1
+        after = got[types(got).index("interrupted"):]
+        assert audio_of(after, 1) == []
+        result = [m for m in got if m["type"] == "turn_result"][0]
+        assert result["reply"] == StubAgent.SENTENCES[0]
+        assert got[-1]["interrupt_reason"] == "stop_button" and got[-1]["reply"] == StubAgent.SENTENCES[0]
+        assert w.agent.finished[-1]["interrupt_reason"] == "stop_button"
+        leave(w, cm)
+
+
+def test_stop_speaking_with_nothing_playing_does_nothing_and_bad_playback_reports_are_refused(quiet):
+    w = barge_world(quiet)
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        ws.send_json({"type": "stop_speaking"})
+        ws.send_json({"type": "playback", "turn_id": 7, "state": "done", "heard_seq": 0, "heard_seconds": 1})
+        ws.send_json({"type": "playback", "turn_id": 1, "state": "paused", "heard_seq": 0, "heard_seconds": 1})
+        got = until(ws, "error")
+        assert types(got) == ["error"] and got[0]["code"] == "bad_message"   # only the bad state; the rest ignored
+        leave(w, cm)
+
+
+def test_a_slow_turn_times_out_listens_again_and_its_late_audio_is_dropped(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=GateStub(consent, sentence_delay=0.01, tone_seconds=0.1), timeout=0.3, grace=10)
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        got = until(ws, "listening", timeout=10)
+        assert types(got) == ["speech_start", "thinking", "interrupted", "error", "listening"]
+        assert got[2]["reason"] == "timeout" and got[3]["code"] == "turn_timeout" and got[3]["retry"] is True
+        assert w.agent.entered.is_set()
+        w.agent.gate.set()                                         # the worker finally makes its audio: dropped
+        late = until(ws, "turn_final", timeout=10)
+        assert audio_of(late, 1) == [] and "turn_result" not in types(late) and "speaking" not in types(late)
+        assert late[-1]["interrupt_reason"] == "timeout" and late[-1]["reply"] == "" and late[-1]["sentences_heard"] == 0
+        assert w.agent.completed[-1]["audio_chunks"] == 3           # made, never sent
+        send_audio(ws, BURST)                                      # the session works again
+        nxt = until(ws, "listening", timeout=10)
+        assert [m["seq"] for m in audio_of(nxt, 2)] == [0, 1, 2] and nxt[-2]["status"] == "ok"
+        leave(w, cm)
+    assert not w.state.stuck
+
+
+def test_a_worker_that_never_stops_gives_agent_stuck_and_the_server_refuses_everyone(quiet):
+    consent = MemoryConsent()
+    agent = GateStub(consent, sentence_delay=0.01, tone_seconds=0.1)
+    w = barge_world(quiet, agent=agent, timeout=0.3, grace=0.3)
+    before = alive_threads()
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        got = until(ws, "<close>", timeout=10)
+        assert types(got) == ["speech_start", "thinking", "interrupted", "error", "listening", "error", "<close>"]
+        assert got[5]["code"] == "agent_stuck" and got[5]["retry"] is False and "restart" in got[5]["message"]
+        assert got[6]["code"] == server.CLOSE_INTERNAL
+        cm.__exit__(None, None, None)
+        h = w.client.get("/health").json()
+        assert h["stuck"] is True and h["status"] == "stuck" and h["busy"] is True
+        with connect(w, settle=False) as ws2:                      # refused: restart the server
+            refused = until(ws2, "<close>")
+        assert refused[0]["code"] == "agent_stuck" and "restart the server" in refused[0]["message"]
+        assert w.state.executor._max_workers == 1 and len(w.state.executor._threads) == 1   # never a second worker
+        agent.gate.set()                                            # (the test ends the thread itself)
+    wait_for(lambda: alive_threads() <= before)
+
+
+def test_a_disconnect_mid_turn_logs_that_nothing_was_heard(gated):
+    w = gated
+    cm, ws = start(w)
+    send_audio(ws, BURST)
+    until(ws, "thinking")
+    assert w.agent.entered.wait(5)
+    ws.close()
+    wait_for(lambda: w.state.finishing)
+    w.agent.gate.set()
+    wait_for(lambda: len(w.agent.finished) == 1 and not w.state.active)
+    f = w.agent.finished[0]
+    assert (f["interrupted"], f["interrupt_reason"], f["sentences_heard"], f["reply"]) == (True, "disconnect", 0, "")
+    assert w.agent.completed[0]["status"] == "ok"                  # the turn itself ran to the end
+    cm.__exit__(None, None, None)

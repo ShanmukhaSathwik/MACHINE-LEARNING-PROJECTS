@@ -66,6 +66,12 @@ base:
   server:
     host: 127.0.0.1          # this computer only; --host overrides
     port: 8765               # not 8000 (Chroma's server default); --port overrides
+    # Barge-in and turn timeout (step 7). Every key is required.
+    barge_in: true                  # talk while the agent speaks to interrupt it (vad.barge_in rules); false = the mic is ignored while it speaks, as before
+    turn_timeout_seconds: 90        # a turn still running this long after you stopped talking is cancelled (error turn_timeout); the session listens again
+    stub_turn_timeout_seconds: 20   # the same for server.py --stub (its turns take about a second)
+    stuck_grace_seconds: 30         # after a cancel the worker has this long to stop; if it does not, the server reports agent_stuck and must be restarted
+    playback_report_wait_ms: 500    # after an interruption, how long to wait for the browser to say how much of the reply it had played
 
   # Speech emotion recognition (guesses the emotion from how the user sounds).
   ser:
@@ -149,6 +155,8 @@ presets:
       quantization: "none" # no compression; not used by the cloud backend
     tts:
       backend: "pyttsx3" # the operating system's built-in voice: offline, no GPU, not expressive
+    server:
+      turn_timeout_seconds: 300  # every model on the CPU: a turn can legitimately take minutes
     finetune:
       base_model: "superb/wav2vec2-base-superb-er"  # small model so the CPU smoke test is quick
       batch_size: 2          # tiny batches on the CPU
