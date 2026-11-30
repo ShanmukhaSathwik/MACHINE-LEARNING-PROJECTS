@@ -70,7 +70,7 @@ Step 9b:
     (nothing logged or stored); after it the reply simply ends at the cut. With defer_finish the history append
     and the log line wait for finish_turn, which keeps only the sentences that started playing: text the user
     never heard is never logged or added to history. Log fields: interrupted, interrupt_reason,
-    sentences_generated, sentences_heard, heard_seconds, heard_estimated.
+    sentences_generated, sentences_heard, heard_seconds, heard_estimated, echo_peak_prob, rejected_strict_starts.
 
 CLI (consent is asked once, before anything is loaded and before the mic opens):
     python gpu/live_agent_gpu.py --wav data/my_voice_v2/01_neutral.wav --user sathwik --preset gpu_24gb
@@ -128,6 +128,7 @@ LOG_FIELDS = (
     "stored_memory_id", "fact", "timings", "ser_model", "memory_backend", "min_similarity",
     "latency",
     "interrupted", "interrupt_reason", "sentences_generated", "sentences_heard", "heard_seconds", "heard_estimated",
+    "echo_peak_prob", "rejected_strict_starts",
 )
 # step 7 of the web plan (barge-in, Stop button, turn timeout; see run_turn / finish_turn):
 #   interrupted         True if the reply was cut (cancelled, or the browser left: "disconnect"), else False
@@ -137,6 +138,10 @@ LOG_FIELDS = (
 #   heard_seconds       seconds of reply audio played, as reported to finish_turn; None when not known
 #   heard_estimated     True when sentences_heard / heard_seconds were estimated from the clock (estimate_heard),
 #                       False when reported, None when not known
+#   echo_peak_prob      highest speech probability the barge-in detector heard while this reply played with no
+#                       barge-in (gpu/server.py, vad_turns.take_stats): echo of the agent's voice + room; None when
+#                       not measured (command line, bench, or the reply was interrupted)
+#   rejected_strict_starts  strict (barge-in) speech starts dropped while it played (same conditions); None if not
 CANCEL_REASONS = ("barge_in", "stop_button", "timeout")
 FINISH_REASONS = CANCEL_REASONS + ("disconnect",)
 # latency (step 6 of the web plan): one monotonic clock (time.perf_counter) across the turn. Each t_* is seconds after
@@ -654,13 +659,15 @@ class LiveAgent:
         return p["turn_id"] if p else None
 
     def finish_turn(self, user_id, turn_id, heard_sentences, interrupted=False, reason=None, heard_seconds=None,
-                    estimated=False):
+                    estimated=False, echo_peak_prob=None, rejected_strict_starts=None):
         """Finish a turn that run_turn(..., defer_finish=True) left open (step 7): append the HEARD reply to history
         (ok turns; crisis turns never go to history) and write its one log line. heard_sentences = clips that
         started playing (clamped to those handed over). The reply logged and kept is only those sentences, unless all
         of them were heard and nothing was cut (then the reply as written). Text never heard is not logged or kept.
         interrupted / reason (one of FINISH_REASONS) add to what run_turn recorded (a cancel inside the turn already
         set them). heard_seconds as reported; estimated=True marks an estimate (estimate_heard).
+        echo_peak_prob / rejected_strict_starts: the server's echo diagnostics for a reply that played without a
+        barge-in (None = not measured); logged as given, for tuning vad.barge_in.
         A turn that made no audio (pyttsx3 / printed text) and was not cut keeps its reply text and sentences_heard
         None (nothing was played, so nothing can be counted); a cut one keeps nothing (sentences_heard 0).
         Returns the logged result, or None if turn_id is not this user's pending turn (already finished, deleted)."""
@@ -674,7 +681,9 @@ class LiveAgent:
         st["pending"] = None
         rec, spoken = p["rec"], p["spoken"]
         cut = bool(rec.get("interrupted")) or bool(interrupted) or reason is not None
-        rec.update(interrupted=cut, interrupt_reason=reason or rec.get("interrupt_reason"))
+        rec.update(interrupted=cut, interrupt_reason=reason or rec.get("interrupt_reason"),
+                   echo_peak_prob=None if echo_peak_prob is None else round(float(echo_peak_prob), 4),
+                   rejected_strict_starts=None if rejected_strict_starts is None else int(rejected_strict_starts))
         if spoken or (cut and rec.get("sentences_generated") == 0):     # cut before any clip: nothing was heard
             k = max(0, min(int(heard_sentences), len(spoken)))
             if cut or k < len(spoken):

@@ -1034,3 +1034,32 @@ def test_a_disconnect_mid_turn_logs_that_nothing_was_heard(gated):
     assert (f["interrupted"], f["interrupt_reason"], f["sentences_heard"], f["reply"]) == (True, "disconnect", 0, "")
     assert w.agent.completed[0]["status"] == "ok"                  # the turn itself ran to the end
     cm.__exit__(None, None, None)
+
+
+def test_the_echo_numbers_reach_the_real_agents_jsonl_log_line(tmp_path, monkeypatch):
+    """The real LiveAgent (test stubs + the CSM chain on a fake TTS) behind the server: a reply that played with no
+    barge-in has its echo diagnostics in the log line finish_turn writes, not only on the console."""
+    from test_turn_api import csm_world
+
+    monkeypatch.chdir(tmp_path)
+    w_agent = csm_world(tmp_path)
+    w_agent.asr.text = "Today was a long day."
+    det = TurnDetector(SETTINGS, CountingProb(), barge_in=STRICT)
+    app = create_app(w_agent.agent, det, FileConsent(w_agent.consent_path), CFG, mode="stub")
+    w = SimpleNamespace(app=app, agent=w_agent.agent, state=app.state.server)
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["barge_in"] is True
+        send_audio(ws, BURST)
+        got = until(ws, "listening", timeout=15)
+        n_audio = len([m for m in got if m["type"] == "audio"])
+        assert n_audio >= 1 and got[-2]["status"] == "ok"
+        send_audio(ws, pcm(0.2))                                   # quiet room while the reply plays
+        ws.send_json({"type": "playback", "turn_id": 1, "state": "done", "heard_seq": n_audio - 1,
+                      "heard_seconds": 0.2})
+        final = until(ws, "turn_final", timeout=10)[-1]
+        assert final["echo_peak_prob"] == 0.0 and final["rejected_strict_starts"] == 0
+        leave(w, cm)
+    line = w_agent.log_lines()[-1]
+    assert line["echo_peak_prob"] == 0.0 and line["rejected_strict_starts"] == 0
+    assert line["sentences_heard"] == n_audio and line["heard_estimated"] is False and line["interrupted"] is False

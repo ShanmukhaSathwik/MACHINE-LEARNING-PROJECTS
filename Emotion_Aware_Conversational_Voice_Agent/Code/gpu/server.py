@@ -330,7 +330,7 @@ class StubAgent:
             self.finish_turn(user_id, p["turn_id"], heard, heard_seconds=seconds, estimated=True)
 
     def finish_turn(self, user_id, turn_id, heard_sentences, interrupted=False, reason=None, heard_seconds=None,
-                    estimated=False):
+                    estimated=False, echo_peak_prob=None, rejected_strict_starts=None):
         """Like LiveAgent.finish_turn: keeps only the heard sentences as the reply; nothing is written."""
         if reason is not None and reason not in live_agent_gpu.FINISH_REASONS:
             raise ValueError(f"reason must be one of {live_agent_gpu.FINISH_REASONS} or None, got {reason!r}")
@@ -340,7 +340,8 @@ class StubAgent:
         del self.pending[user_id]
         rec, spoken = p["rec"], p["spoken"]
         cut = bool(rec.get("interrupted")) or bool(interrupted) or reason is not None
-        rec.update(interrupted=cut, interrupt_reason=reason or rec.get("interrupt_reason"))
+        rec.update(interrupted=cut, interrupt_reason=reason or rec.get("interrupt_reason"),
+                   echo_peak_prob=echo_peak_prob, rejected_strict_starts=rejected_strict_starts)
         if spoken or (cut and rec.get("sentences_generated") == 0):
             k = max(0, min(int(heard_sentences), len(spoken)))
             if cut or k < len(spoken):
@@ -926,8 +927,11 @@ class Session:
         r = turn.raw_result
         if not self.defer or r is None or r.get("status") not in ("ok", "crisis"):
             return None                                # nothing deferred (repeat / delete / cancelled / failed)
+        echo = turn.echo or {}                         # measured only for an audible reply with no barge-in
         return self.state.agent.finish_turn(self.user_id, r.get("turn_id"), heard, interrupted=reason is not None,
-                                            reason=reason, heard_seconds=seconds, estimated=estimated)
+                                            reason=reason, heard_seconds=seconds, estimated=estimated,
+                                            echo_peak_prob=echo.get("peak_prob"),
+                                            rejected_strict_starts=echo.get("rejected_candidates"))
 
     async def _send_final(self, turn, fut):
         try:
@@ -939,12 +943,12 @@ class Session:
             self.turns.pop(turn.n, None)
         if not rec:
             return
-        echo = turn.echo or {}
         self.send({"type": "turn_final", "turn_id": turn.n, "interrupted": bool(rec.get("interrupted")),
                    "interrupt_reason": rec.get("interrupt_reason"), "reply": rec.get("reply"),
                    "sentences_heard": rec.get("sentences_heard"), "sentences_generated": rec.get("sentences_generated"),
                    "heard_seconds": rec.get("heard_seconds"), "heard_estimated": rec.get("heard_estimated"),
-                   "echo_peak_prob": echo.get("peak_prob"), "rejected_strict_starts": echo.get("rejected_candidates")})
+                   "echo_peak_prob": rec.get("echo_peak_prob"),
+                   "rejected_strict_starts": rec.get("rejected_strict_starts")})
 
 
 async def _refuse(ws, code, message, close_code, retry=False):

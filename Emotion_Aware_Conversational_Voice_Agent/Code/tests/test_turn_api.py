@@ -594,3 +594,24 @@ def test_cancel_must_be_a_turn_cancel(tmp_path):
     w = World(tmp_path)
     with pytest.raises(ValueError, match="TurnCancel"):
         turn(w, "Hello.", cancel=object())
+
+
+def test_finish_turn_logs_the_echo_diagnostics_it_is_given(tmp_path, no_fallback):
+    w = long_world(tmp_path)
+    r = turn(w, "Today was a long day.", play=False, on_audio=Chunks(), defer_finish=True)
+    w.agent.finish_turn("alice", r["turn_id"], heard_sentences=5, heard_seconds=0.5, echo_peak_prob=0.4237,
+                        rejected_strict_starts=2)
+    line = w.log_lines()[-1]
+    assert line["echo_peak_prob"] == 0.4237 and line["rejected_strict_starts"] == 2
+    r2 = turn(w, "And another thing.", play=False, on_audio=Chunks(), defer_finish=True)
+    w.agent.finish_turn("alice", r2["turn_id"], heard_sentences=1, interrupted=True, reason="barge_in")
+    line2 = w.log_lines()[-1]
+    assert line2["echo_peak_prob"] is None and line2["rejected_strict_starts"] is None   # not measured: None
+
+
+def test_the_command_line_logs_no_echo_numbers(tmp_path):
+    w = World(tmp_path)
+    turn(w, "Today was a long day.")
+    line = w.log_lines()[-1]
+    assert set(line) == set(live_agent_gpu.LOG_FIELDS)
+    assert line["echo_peak_prob"] is None and line["rejected_strict_starts"] is None
