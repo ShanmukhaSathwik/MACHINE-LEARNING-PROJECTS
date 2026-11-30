@@ -6,8 +6,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { Downsampler, FRAME_SAMPLES, TARGET_RATE } from "../../gpu/web/mic-worklet.js";
-import { int16ToFloat32, nextStart, MIN_AHEAD } from "../../gpu/web/audio.js";
-import { AudioPairer, formatStrategy, isValidUserId } from "../../gpu/web/protocol.js";
+import { heardUpTo, int16ToFloat32, nextStart, MIN_AHEAD, Player } from "../../gpu/web/audio.js";
+import { AudioPairer, canSendFrame, finalBubbleText, formatStrategy, isValidUserId, parseReady, playbackReport }
+  from "../../gpu/web/protocol.js";
 
 function sine(rate, seconds, freq, amp = 0.5) {
   const n = Math.round(rate * seconds);
@@ -126,4 +127,101 @@ test("strategies are shown readably, missing ones as null (the page shows n/a)",
   assert.equal(formatStrategy("EMPATHETIC_SUPPORT"), "Empathetic support");
   assert.equal(formatStrategy(null), null);
   assert.equal(formatStrategy(""), null);
+});
+
+// ---------------------------------------------------------------- step 7: how much was heard, the mic gate, reports
+
+test("heardUpTo: the last clip that had started, and the seconds actually played", () => {
+  const schedule = [{ seq: 0, start: 1.0, duration: 2.0 }, { seq: 1, start: 3.0, duration: 1.5 },
+                    { seq: 2, start: 4.5, duration: 1.0 }];
+  assert.deepEqual(heardUpTo(0.5, schedule), { heardSeq: null, heardSeconds: 0 });   // not started yet
+  assert.deepEqual(heardUpTo(1.0, schedule), { heardSeq: 0, heardSeconds: 0 });       // clip 0 starts now
+  assert.deepEqual(heardUpTo(2.25, schedule), { heardSeq: 0, heardSeconds: 1.25 });
+  assert.deepEqual(heardUpTo(3.5, schedule), { heardSeq: 1, heardSeconds: 2.5 });     // clip 1 has started
+  assert.deepEqual(heardUpTo(99, schedule), { heardSeq: 2, heardSeconds: 4.5 });      // all of it
+  assert.deepEqual(heardUpTo(5, []), { heardSeq: null, heardSeconds: 0 });
+  // a gap between clips (the next sentence arrived late) is not counted as heard
+  const gap = [{ seq: 0, start: 0, duration: 1 }, { seq: 1, start: 3, duration: 1 }];
+  assert.deepEqual(heardUpTo(2.5, gap), { heardSeq: 0, heardSeconds: 1 });
+  assert.deepEqual(heardUpTo(3.2, gap), { heardSeq: 1, heardSeconds: 1.2 });
+});
+
+// A fake AudioContext: just enough for Player (time is set by the test; sources end when the test says so).
+function fakeCtx() {
+  const ctx = { currentTime: 0, destination: {}, sources: [] };
+  ctx.createBuffer = (channels, length, rate) => ({ duration: length / rate, copyToChannel() {} });
+  ctx.createBufferSource = () => {
+    const src = { buffer: null, onended: null, started: null, stopped: false,
+                  connect() {}, disconnect() {}, start(t) { this.started = t; }, stop() { this.stopped = true; } };
+    ctx.sources.push(src);
+    return src;
+  };
+  ctx.end = (src) => { if (src.onended) src.onended(); };
+  return ctx;
+}
+
+test("Player keeps each clip's seq and start, survives a gap, and stop() clears the queue", () => {
+  const ctx = fakeCtx();
+  const idle = [];
+  const p = new Player(ctx, (reason, progress) => idle.push([reason, progress]));
+  const second = new Float32Array(24000);                          // 1 s at 24 kHz
+  p.enqueue(second, 24000, { seq: 0, turnId: 1 });
+  p.enqueue(second, 24000, { seq: 1, turnId: 1 });
+  assert.deepEqual(p.schedule.map((x) => [x.seq, +x.start.toFixed(3)]), [[0, 0.05], [1, 1.05]]);   // back to back
+  ctx.currentTime = 2.2;
+  ctx.end(ctx.sources[0]);
+  ctx.end(ctx.sources[1]);
+  assert.deepEqual(idle, [["ended", { turnId: 1, heardSeq: 1, heardSeconds: 2 }]]);  // ran dry
+  p.enqueue(second, 24000, { seq: 2, turnId: 1 });                 // the next sentence after a gap: same reply
+  assert.equal(p.schedule.length, 3);
+  ctx.currentTime = 2.75;                                           // 0.5 s into clip 2 (starts at 2.25)
+  const progress = p.stop();
+  assert.deepEqual(progress, { turnId: 1, heardSeq: 2, heardSeconds: 2.5 });
+  assert.equal(ctx.sources[2].stopped, true);
+  assert.deepEqual(idle[1], ["stopped", progress]);
+  assert.equal(p.playing, false);
+  assert.deepEqual(p.schedule, []);                                 // the queue is cleared
+  assert.deepEqual(p.stop(), { turnId: 1, heardSeq: null, heardSeconds: 0 });   // nothing playing: no onIdle
+  assert.equal(idle.length, 2);
+  p.enqueue(second, 24000, { seq: 0, turnId: 2 });                 // a new reply: a new schedule
+  assert.equal(p.turnId, 2);
+  assert.deepEqual(p.schedule.map((x) => x.seq), [0]);
+});
+
+test("the mic gate: barge-in on sends all the time, off keeps the old listening-only gate", () => {
+  const base = { open: true, muted: false, ended: false, phase: "listening", playing: false, gate: null };
+  for (const phase of ["listening", "thinking", "speaking"]) {
+    assert.equal(canSendFrame({ ...base, bargeIn: true, phase, playing: true }), true, phase);   // also while playing
+  }
+  assert.equal(canSendFrame({ ...base, bargeIn: false }), true);
+  assert.equal(canSendFrame({ ...base, bargeIn: false, playing: true }), false);           // the reply plays
+  assert.equal(canSendFrame({ ...base, bargeIn: false, gate: 123 }), false);              // the 300 ms pause
+  assert.equal(canSendFrame({ ...base, bargeIn: false, phase: "thinking" }), false);
+  assert.equal(canSendFrame({ ...base, bargeIn: false, phase: "speaking" }), false);
+  for (const off of [{ open: false }, { muted: true }, { ended: true }]) {
+    assert.equal(canSendFrame({ ...base, bargeIn: true, ...off }), false, JSON.stringify(off));
+    assert.equal(canSendFrame({ ...base, bargeIn: false, ...off }), false, JSON.stringify(off));
+  }
+});
+
+test("ready: barge-in only when the server says so; an older server keeps the old behaviour", () => {
+  assert.deepEqual(parseReady({ barge_in: true, barge_in_note: null, turn_timeout_seconds: 90 }),
+    { bargeIn: true, reports: true, note: null, turnTimeoutSeconds: 90 });
+  assert.deepEqual(parseReady({ barge_in: false, barge_in_note: "barge-in is off in the config", turn_timeout_seconds: 20 }),
+    { bargeIn: false, reports: true, note: "barge-in is off in the config", turnTimeoutSeconds: 20 });
+  assert.deepEqual(parseReady({ user_id: "a", silence_ms: 3000 }),                    // before step 7
+    { bargeIn: false, reports: false, note: null, turnTimeoutSeconds: null });
+});
+
+test("playback reports and the heard bubble text", () => {
+  assert.deepEqual(playbackReport(3, "interrupted", { heardSeq: 1, heardSeconds: 2.34567 }),
+    { type: "playback", turn_id: 3, state: "interrupted", heard_seq: 1, heard_seconds: 2.346 });
+  assert.deepEqual(playbackReport(3, "done", { heardSeq: null, heardSeconds: 0 }),
+    { type: "playback", turn_id: 3, state: "done", heard_seq: null, heard_seconds: 0 });
+  assert.equal(playbackReport(1, "stopped", null).heard_seq, null);
+  assert.equal(finalBubbleText({ interrupted: true, reply: "One is here." }), "One is here. …");
+  assert.equal(finalBubbleText({ interrupted: true, reply: "" }), "…");
+  assert.equal(finalBubbleText({ interrupted: false, reply: "All of it." }), "All of it.");
+  assert.equal(finalBubbleText({ interrupted: false, reply: "" }), null);
+  assert.equal(finalBubbleText(null), null);
 });

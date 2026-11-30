@@ -1,10 +1,18 @@
-// app.js - Voice Companion page (step 5): consent screen, conversation screen, /ws protocol, UI state.
-// Protocol: gpu/server.py docstring. Nothing is requested from the microphone until "Start talking".
+// app.js - Voice Companion page (step 5; barge-in, Stop and turn timeout: step 7): consent screen, conversation
+// screen, /ws protocol, UI state. Protocol: gpu/server.py docstring. Nothing is requested from the microphone until
+// "Start talking".
+//
+// Turns are matched by the connection's turn number (turn_id in thinking / audio / interrupted / turn_final /
+// playback). turn_result.turn_id is the agent's log id only: turn_results come in turn order, so each one belongs to
+// the oldest turn still waiting for it (a timed-out turn gets none).
 
-import { AudioPairer, formatStrategy, isValidUserId } from "./protocol.js";
+import { AudioPairer, canSendFrame, finalBubbleText, formatStrategy, isValidUserId, parseReady, playbackReport }
+  from "./protocol.js";
 import { MicCapture, Player, int16ToFloat32 } from "./audio.js";
 
-const RESUME_DELAY_MS = 300;     // after the reply stops playing, wait this long before mic frames are sent again
+const RESUME_DELAY_MS = 300;     // barge-in off only: after the reply stops playing, wait this long before mic frames
+                                 // are sent again (with barge-in on, frames flow all the time)
+const TIP = "For demos, use headphones and Chrome or Edge, so I don't hear my own voice.";
 
 const $ = (id) => document.getElementById(id);
 const user = new URLSearchParams(location.search).get("user");
@@ -18,16 +26,20 @@ const s = {
   pairer: new AudioPairer(),
   phase: "connecting",   // the server's side: connecting | listening | thinking | speaking
   muted: false,
-  gate: null,            // the RESUME_DELAY_MS timer after playback
-  dropAudio: false,      // "Stop speaking" was pressed: ignore the rest of this turn's audio
+  gate: null,            // the RESUME_DELAY_MS timer after playback (barge-in off)
   closing: false,        // we closed the socket ourselves
   ended: null,           // session_end reason, while the last reply finishes playing
   lastError: null,
   hint: null,
   capped: false,
-  userBubble: null,
-  agentBubble: null,
   status: "",
+  bargeIn: false,        // ready.barge_in: mic frames flow while the reply plays
+  reports: false,        // the server understands playback / stop_speaking (step 7)
+  turns: new Map(),      // turn number -> {userBubble, agentBubble, resultIn, finalIn, reported, hadAudio, timedOut}
+  awaiting: [],          // turn numbers waiting for their turn_result, oldest first
+  turnId: null,          // the turn the server is working on (thinking.turn_id)
+  localTurn: 0,          // numbering for an older server that sends no turn_id
+  dropTurns: new Set(),  // turns whose remaining audio is ignored (Stop pressed, or interrupted)
 };
 
 // ---------------------------------------------------------------- screens
@@ -149,9 +161,18 @@ function connect() {
   const ws = new WebSocket(`${scheme}://${location.host}/ws`);   // same host: the Origin check accepts it
   ws.binaryType = "arraybuffer";
   s.ws = ws;
-  ws.onopen = () => ws.send(JSON.stringify({ type: "hello", user_id: user, consent: true }));
+  ws.onopen = () => {
+    const hello = { type: "hello", user_id: user, consent: true };
+    const ec = s.mic ? s.mic.echoCancellation : null;   // what the browser really applied to the mic track
+    if (typeof ec === "boolean") hello.echo_cancellation = ec;
+    ws.send(JSON.stringify(hello));
+  };
   ws.onmessage = (ev) => { if (ws === s.ws) onMessage(ev.data); };
   ws.onclose = (ev) => { if (ws === s.ws) onClose(ev); };
+}
+
+function send(msg) {
+  if (s.ws && s.ws.readyState === WebSocket.OPEN) s.ws.send(JSON.stringify(msg));
 }
 
 function onFrame(buf) {
@@ -159,8 +180,10 @@ function onFrame(buf) {
 }
 
 function canSend() {
-  return Boolean(s.ws && s.ws.readyState === WebSocket.OPEN && !s.muted && s.phase === "listening" && !s.ended
-    && s.player && !s.player.playing && s.gate === null);
+  return canSendFrame({
+    open: Boolean(s.ws && s.ws.readyState === WebSocket.OPEN), muted: s.muted, ended: Boolean(s.ended),
+    bargeIn: s.bargeIn, phase: s.phase, playing: Boolean(s.player && s.player.playing), gate: s.gate,
+  });
 }
 
 function onMessage(data) {
@@ -179,7 +202,7 @@ function onMessage(data) {
     case "audio":
       return;                                  // its frame comes next
     case "ready":
-      $("signed-in").textContent = `Signed in as ${m.user_id}`;
+      onReady(m);
       break;
     case "listening":
       s.phase = "listening";
@@ -189,17 +212,19 @@ function onMessage(data) {
       s.hint = "I'm hearing you…";
       break;
     case "thinking":
-      s.phase = "thinking";
-      s.hint = null;
-      s.capped = Boolean(m.capped);
-      s.pairer.newTurn();
-      s.userBubble = addBubble("user", "…", true);
+      onThinking(m);
       break;
     case "speaking":
       s.phase = "speaking";
       break;
     case "turn_result":
       finishTurn(m);
+      break;
+    case "interrupted":
+      onInterrupted(m);
+      break;
+    case "turn_final":
+      onTurnFinal(m);
       break;
     case "session_end":
       endSession(m.reason);
@@ -213,41 +238,112 @@ function onMessage(data) {
   render();
 }
 
+function onReady(m) {
+  $("signed-in").textContent = `Signed in as ${m.user_id}`;
+  const r = parseReady(m);
+  s.bargeIn = r.bargeIn;
+  s.reports = r.reports;
+  if (r.note) $("tip").textContent = `Interrupting me by voice is off (${r.note}). ${TIP}`;
+  else if (r.bargeIn) $("tip").textContent = `You can interrupt me by talking. ${TIP}`;
+  else $("tip").textContent = TIP;
+}
+
+function onThinking(m) {
+  s.phase = "thinking";
+  s.hint = null;
+  s.capped = Boolean(m.capped);
+  s.pairer.newTurn();
+  const n = Number.isInteger(m.turn_id) ? m.turn_id : ++s.localTurn;
+  s.turnId = n;
+  s.turns.set(n, { userBubble: addBubble("user", "…", true), agentBubble: null, resultIn: false, finalIn: false,
+                   reported: false, hadAudio: false, timedOut: false });
+  s.awaiting.push(n);
+}
+
 function onAudio(header, buf) {
-  if (s.dropAudio || !s.player) return;
-  s.player.enqueue(int16ToFloat32(buf), header.sample_rate);
-  if (!s.agentBubble) s.agentBubble = addBubble("agent", "");
-  if (header.text) setBubble(s.agentBubble, `${s.agentBubble.textContent} ${header.text}`.trim());
+  const n = Number.isInteger(header.turn_id) ? header.turn_id : s.turnId;
+  if (s.dropTurns.has(n) || !s.player) return;
+  s.player.enqueue(int16ToFloat32(buf), header.sample_rate, { seq: header.seq, turnId: n });
+  const t = s.turns.get(n);
+  if (t) {
+    t.hadAudio = true;
+    if (!t.agentBubble) t.agentBubble = addBubble("agent", "");
+    if (header.text) setBubble(t.agentBubble, `${t.agentBubble.textContent} ${header.text}`.trim());
+  }
   render();
 }
 
 function finishTurn(m) {
+  const n = s.awaiting.shift();
+  const t = n === undefined ? null : s.turns.get(n);
   const showUser = typeof m.transcript === "string" && m.transcript.trim() && m.status !== "repeat";
-  if (s.userBubble) {
-    if (showUser) setBubble(s.userBubble, m.transcript); else s.userBubble.remove();
+  if (t && t.userBubble) {
+    if (showUser) setBubble(t.userBubble, m.transcript); else t.userBubble.remove();
+    t.userBubble = null;
   } else if (showUser) {
     addBubble("user", m.transcript);
   }
-  if (typeof m.reply === "string" && m.reply.trim()) {
-    if (!s.agentBubble) s.agentBubble = addBubble("agent", "");
-    setBubble(s.agentBubble, m.reply);        // the full reply is the reference text
+  // the reply as generated; for a cut reply turn_final shows what was actually heard
+  if (t && !s.dropTurns.has(n) && typeof m.reply === "string" && m.reply.trim()) {
+    if (!t.agentBubble) t.agentBubble = addBubble("agent", "");
+    setBubble(t.agentBubble, m.reply);
   }
-  s.userBubble = s.agentBubble = null;
-  s.dropAudio = false;
+  if (t) {
+    t.resultIn = true;
+    maybeReportDone(n);
+    if (t.finalIn || !s.reports) s.turns.delete(n);     // an older server sends no turn_final
+  }
   updatePanel(m);
   refreshEmpty();
+}
+
+function onInterrupted(m) {
+  const n = m.turn_id;
+  s.dropTurns.add(n);                                      // nothing more of this reply is played
+  let progress = null;
+  if (s.player && s.player.turnId === n) progress = s.player.stop();   // silence at once; how much was heard
+  const t = s.turns.get(n);
+  if (t && !t.reported && s.reports && Number.isInteger(n)) {
+    t.reported = true;
+    send(playbackReport(n, "interrupted", progress || { heardSeq: null, heardSeconds: 0 }));
+  }
+  if (m.reason === "timeout" && t) {
+    t.timedOut = true;
+    s.awaiting = s.awaiting.filter((x) => x !== n);       // a timed-out turn gets no turn_result
+    if (t.userBubble) { t.userBubble.remove(); t.userBubble = null; }
+  }
+  s.phase = "listening";                                   // barge-in: the server is already hearing the new speech
+  s.hint = m.reason === "barge_in" ? "I'm hearing you…" : null;
+}
+
+function onTurnFinal(m) {
+  const t = s.turns.get(m.turn_id);
+  if (!t) return;
+  t.finalIn = true;
+  const text = finalBubbleText(m);
+  const hasReply = typeof m.reply === "string" && m.reply.trim();
+  if (text !== null && (t.agentBubble || hasReply)) {
+    if (!t.agentBubble) t.agentBubble = addBubble("agent", "");
+    setBubble(t.agentBubble, text);                      // only what was heard ("…" when it was cut)
+  }
+  if (t.resultIn || t.timedOut) s.turns.delete(m.turn_id);
 }
 
 function onError(m) {
   s.lastError = m;
   if (m.code === "turn_failed") {
-    if (s.userBubble) { s.userBubble.remove(); s.userBubble = null; }
+    const n = s.awaiting.shift();
+    const t = n === undefined ? null : s.turns.get(n);
+    if (t && t.userBubble) t.userBubble.remove();
+    if (n !== undefined) s.turns.delete(n);
     addBubble("agent", "Sorry, something went wrong on my side. Please say that again.");
-    s.agentBubble = null;
+  } else if (m.code === "turn_timeout") {
+    addBubble("agent", "That took me too long, so I stopped. Please say that again.");
+    s.hint = "Go ahead, I'm listening.";
   } else if (m.code === "bad_audio" || m.code === "bad_message") {
     console.warn("server:", m.message);
   }
-  // busy / origin_refused / consent_required / hello problems: the server closes next (onClose shows why)
+  // agent_stuck / busy / origin_refused / consent_required / hello problems: the server closes next (onClose)
 }
 
 function endSession(reason) {
@@ -277,6 +373,11 @@ function onClose(ev) {
   if (s.closing) return;                 // we ended it, or session_end is finishing it
   const err = s.lastError;
   teardown();
+  if (err && err.code === "agent_stuck") {
+    showNotice("The companion has stopped responding",
+      "Its worker did not stop after a cancel. Restart the server, then open this page again.", [BACK]);
+    return;
+  }
   if (ev.code === 1013 || (err && err.code === "busy")) {
     const retry = !err || err.retry;
     showNotice("The companion is busy",
@@ -300,17 +401,38 @@ function onClose(ev) {
 
 // ---------------------------------------------------------------- playback, mute, stop
 
-function onPlaybackIdle() {
+// reason "ended": the queue ran dry (maybe only a gap before the next sentence); "stopped": stop() was called.
+function onPlaybackIdle(reason, progress) {
   if (s.ended) { finishEnd(); return; }
-  clearTimeout(s.gate);
-  s.gate = setTimeout(() => { s.gate = null; render(); }, RESUME_DELAY_MS);   // let the room go quiet
+  if (reason === "ended" && progress) maybeReportDone(progress.turnId);
+  if (!s.bargeIn) {
+    clearTimeout(s.gate);
+    s.gate = setTimeout(() => { s.gate = null; render(); }, RESUME_DELAY_MS);   // let the room go quiet
+  }
   render();
+}
+
+// "done" once the whole reply has played: its turn_result is in (no more audio can come) and nothing is playing.
+function maybeReportDone(n) {
+  const t = s.turns.get(n);
+  if (!t || t.reported || !t.resultIn || !t.hadAudio || !s.player || s.player.playing || s.player.turnId !== n) return;
+  t.reported = true;
+  if (s.reports && Number.isInteger(n)) send(playbackReport(n, "done", s.player.progress()));
 }
 
 function stopSpeaking() {
   if (!s.player || !s.player.playing) return;
-  s.dropAudio = s.phase !== "listening";     // the server may still be producing this turn's audio
-  s.player.stop();                            // -> onPlaybackIdle -> the 300 ms pause, then listening
+  const n = s.player.turnId;
+  s.dropTurns.add(n);                         // the server may still be producing this turn's audio
+  const progress = s.player.stop();           // -> onPlaybackIdle (barge-in off: the 300 ms pause, then listening)
+  if (s.reports && Number.isInteger(n)) {
+    send({ type: "stop_speaking" });          // the server cuts the reply (a crisis reply too) ...
+    const t = s.turns.get(n);
+    if (t && !t.reported) {
+      t.reported = true;
+      send(playbackReport(n, "stopped", progress));   // ... and logs only what was heard
+    }
+  }
 }
 
 function toggleMute() {
@@ -327,11 +449,13 @@ function toggleMute() {
 
 function render() {
   const playing = Boolean(s.player && s.player.playing);
+  const speakingTurn = s.phase === "speaking" && !s.dropTurns.has(s.turnId);
   let mode, status, hint;
   if (s.phase === "connecting") {
     mode = "thinking"; status = "Connecting"; hint = "One moment…";
-  } else if (playing || (s.phase === "speaking" && !s.dropAudio) || s.gate !== null || s.ended) {
-    mode = "speaking"; status = "Speaking"; hint = s.ended ? "Saying goodbye…" : "You can stop me at any time.";
+  } else if (playing || speakingTurn || s.gate !== null || s.ended) {
+    mode = "speaking"; status = "Speaking";
+    hint = s.ended ? "Saying goodbye…" : s.bargeIn ? "Talk any time to interrupt me." : "You can stop me at any time.";
   } else if (s.phase === "thinking" || s.phase === "speaking") {
     mode = "thinking"; status = "Thinking";
     hint = s.capped ? "That was a long turn, so I listened to the first part." : "Give me a moment…";
@@ -368,10 +492,12 @@ function refreshEmpty() {
 function resetConversation() {
   for (const b of $("transcript").querySelectorAll(".bubble")) b.remove();
   refreshEmpty();
-  Object.assign(s, { phase: "connecting", muted: false, dropAudio: false, ended: null, hint: null, capped: false,
-                     userBubble: null, agentBubble: null, status: "" });
+  Object.assign(s, { phase: "connecting", muted: false, ended: null, hint: null, capped: false, status: "",
+                     bargeIn: false, reports: false, turns: new Map(), awaiting: [], turnId: null, localTurn: 0,
+                     dropTurns: new Set() });
   $("mute").setAttribute("aria-pressed", "false");
   $("mute").setAttribute("aria-label", "Mute microphone");
+  $("tip").textContent = TIP;
   updatePanel({});
 }
 

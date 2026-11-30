@@ -2,6 +2,7 @@
 server.py - localhost WebSocket server for the live conversation (step 4 of the web plan; barge-in: step 7).
 
     python gpu/server.py --stub                        (fake agent: no models, writes nothing; Silero VAD still runs)
+    python gpu/server.py --stub --stub-tone-seconds 2  (longer stub replies: 3 tones of 2 s, to interrupt by ear)
     python gpu/server.py --preset gpu_24gb             (the real agent, built exactly like live_agent_gpu.py --vad)
     options: --host / --port (default: server: in gpu_config.yaml, 127.0.0.1:8765), --allow-remote
 
@@ -244,8 +245,9 @@ class StubAgent:
 
     SENTENCES = ("Hello, this is the stub agent.", "No models are loaded.", "Each sentence has its own tone.")
     SAMPLE_RATE = 24000
+    DEFAULT_TONE_SECONDS = 0.4     # server.py --stub-tone-seconds changes it
 
-    def __init__(self, consent, sentence_delay=0.3, tone_seconds=0.4, sentences=None):
+    def __init__(self, consent, sentence_delay=0.3, tone_seconds=DEFAULT_TONE_SECONDS, sentences=None):
         self.consent = consent
         self.sentence_delay = float(sentence_delay)
         self.tone_seconds = float(tone_seconds)
@@ -1043,7 +1045,12 @@ def _main(argv=None) -> int:
     ap.add_argument("--port", type=int, help=f"default: server.port in gpu_config.yaml ({DEFAULT_PORT})")
     ap.add_argument("--allow-remote", action="store_true",
                     help="allow a host other than 127.0.0.1 / localhost / ::1 (e.g. 0.0.0.0): off by default")
+    ap.add_argument("--stub-tone-seconds", type=float, default=None,
+                    help=f"--stub only: seconds of each reply tone (default {StubAgent.DEFAULT_TONE_SECONDS}); e.g. 2 "
+                         "makes replies long enough to interrupt by ear")
     args = ap.parse_args(argv)
+    if args.stub_tone_seconds is not None and (not args.stub or not 0 < args.stub_tone_seconds <= 30):
+        ap.error("--stub-tone-seconds needs --stub and a value in (0, 30]")
 
     from device import load_config
 
@@ -1060,7 +1067,8 @@ def _main(argv=None) -> int:
         return 1
     if args.stub:
         consent = MemoryConsent()
-        agent, mode = StubAgent(consent), "stub"
+        tone = args.stub_tone_seconds if args.stub_tone_seconds is not None else StubAgent.DEFAULT_TONE_SECONDS
+        agent, mode = StubAgent(consent, tone_seconds=tone), "stub"
     else:
         try:
             cfg, agent = live_agent_gpu.build_live_agent(args.preset, play=False)

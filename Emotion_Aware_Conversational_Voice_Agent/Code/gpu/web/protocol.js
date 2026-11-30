@@ -55,6 +55,48 @@ export class AudioPairer {
   }
 }
 
+// ---------------------------------------------------------------- step 7: barge-in
+
+// What the page needs out of the ready message. An older server sends no barge_in: the page keeps the old mic gate.
+export function parseReady(m) {
+  const known = Boolean(m) && typeof m.barge_in === "boolean";
+  return {
+    bargeIn: known && m.barge_in === true,
+    reports: known,                                   // this server understands playback / stop_speaking
+    note: (known && typeof m.barge_in_note === "string" && m.barge_in_note) || null,
+    turnTimeoutSeconds: m && typeof m.turn_timeout_seconds === "number" ? m.turn_timeout_seconds : null,
+  };
+}
+
+// The mic gate: may this 32 ms frame be sent? With barge-in on, frames flow all the time (also while the reply plays:
+// that is how the server hears an interruption; it ignores them while it is thinking). With barge-in off (or an
+// older server): only while listening, nothing playing, and after the short pause that follows playback (gate).
+export function canSendFrame({ open, muted, ended, bargeIn, phase, playing, gate }) {
+  if (!open || muted || ended) return false;
+  if (bargeIn) return true;
+  return phase === "listening" && !playing && gate === null;
+}
+
+// The playback report for turn turnId (the connection's turn number). state: "done" | "interrupted" | "stopped".
+export function playbackReport(turnId, state, progress) {
+  return {
+    type: "playback",
+    turn_id: turnId,
+    state,
+    heard_seq: progress && Number.isInteger(progress.heardSeq) ? progress.heardSeq : null,
+    heard_seconds: progress && Number.isFinite(progress.heardSeconds) ? Math.round(progress.heardSeconds * 1000) / 1000 : null,
+  };
+}
+
+// The agent bubble once turn_final says what was heard: the heard text, with "…" when the reply was cut.
+// null = leave the bubble as it is (nothing to show).
+export function finalBubbleText(final) {
+  if (!final) return null;
+  const reply = typeof final.reply === "string" ? final.reply.trim() : "";
+  if (final.interrupted) return reply ? `${reply} …` : "…";
+  return reply || null;
+}
+
 // "EMPATHETIC_SUPPORT" -> "Empathetic support"; anything that is not a non-empty string -> null.
 export function formatStrategy(strategy) {
   if (typeof strategy !== "string" || !strategy.trim()) return null;

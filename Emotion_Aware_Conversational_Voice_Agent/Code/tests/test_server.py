@@ -1063,3 +1063,54 @@ def test_the_echo_numbers_reach_the_real_agents_jsonl_log_line(tmp_path, monkeyp
     line = w_agent.log_lines()[-1]
     assert line["echo_peak_prob"] == 0.0 and line["rejected_strict_starts"] == 0
     assert line["sentences_heard"] == n_audio and line["heard_estimated"] is False and line["interrupted"] is False
+
+
+# ---------------------------------------------------------------- step 7, part B: tools and page
+
+def test_stub_tone_seconds_makes_longer_stub_replies_and_needs_stub(monkeypatch, capsys):
+    det = TurnDetector(SETTINGS, CountingProb(), barge_in=STRICT)
+    monkeypatch.setattr(live_agent_gpu, "build_vad_detector", lambda preset: det)
+    monkeypatch.setattr(live_agent_gpu, "build_live_agent", lambda *a, **k: pytest.fail("models loaded"))
+    ran = {}
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port, **k: ran.update(app=app))
+    assert server._main(["--stub", "--stub-tone-seconds", "2.5"]) == 0
+    agent = ran["app"].state.server.agent
+    assert isinstance(agent, StubAgent) and agent.tone_seconds == 2.5 and agent.tone(0).size == int(2.5 * 24000)
+    assert "barge_in on, turn timeout 20 s" in capsys.readouterr().out
+    ran["app"].state.server.executor.shutdown()
+    assert server._main(["--stub"]) == 0
+    assert ran["app"].state.server.agent.tone_seconds == StubAgent.DEFAULT_TONE_SECONDS == 0.4   # unchanged default
+    ran["app"].state.server.executor.shutdown()
+    for bad in (["--stub-tone-seconds", "2"], ["--stub", "--stub-tone-seconds", "0"]):
+        with pytest.raises(SystemExit):
+            server._main(bad)
+        assert "--stub-tone-seconds needs --stub" in capsys.readouterr().err
+
+
+def test_the_test_clients_barge_in_check():
+    import ws_test_client
+
+    good = SimpleNamespace(thinking_ids=[1, 2], interrupted=[{"turn_id": 1, "reason": "barge_in"}], audio_after_cut=[],
+                           first_seq={1: 0, 2: 0}, results=2)
+    assert ws_test_client.barge_in_problems(good) == []
+    bad = SimpleNamespace(thinking_ids=[1], interrupted=[], audio_after_cut=[{"turn_id": 1}], first_seq={1: 0},
+                          results=1)
+    problems = " | ".join(ws_test_client.barge_in_problems(bad))
+    for text in ("no interrupted message for turn 1", "arrived after interrupted", "turn 2 never started",
+                 "1 turn_result(s), expected 2"):
+        assert text in problems
+    late = SimpleNamespace(thinking_ids=[1, 2], interrupted=[{"turn_id": 1, "reason": "timeout"}], audio_after_cut=[],
+                           first_seq={1: 0, 2: 1}, results=2)
+    problems = " | ".join(ws_test_client.barge_in_problems(late))
+    assert "not barge_in" in problems and "first audio seq is 1, expected 0" in problems
+
+
+def test_the_page_tells_demo_users_to_use_headphones_and_chrome_or_edge(world):
+    r = world.client.get("/")
+    assert "headphones" in r.text and "Chrome or Edge" in r.text
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    for needle in ('type: "stop_speaking"', '"interrupted"', '"done"', '"stopped"', "echo_cancellation",
+                   'case "turn_final"', '"agent_stuck"', '"turn_timeout"', "Restart the server"):
+        assert needle in app_js, needle

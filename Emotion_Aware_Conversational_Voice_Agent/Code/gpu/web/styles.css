@@ -176,6 +176,7 @@ input[type="checkbox"]:focus-visible { outline-offset: 2px; }
 }
 .status { font-family: var(--serif); font-weight: 600; font-size: 1.5rem; color: var(--text); line-height: 1.2; }
 .hint { color: var(--muted); text-align: center; min-height: 1.55em; }
+.tip { text-align: center; max-width: 34em; margin: 2px auto 0; line-height: 1.4; }
 
 /* the 7 bars sit below the label and only move while speaking (they keep their space, so nothing jumps) */
 .bars { display: flex; align-items: flex-end; gap: 4px; height: 22px; visibility: hidden; }
