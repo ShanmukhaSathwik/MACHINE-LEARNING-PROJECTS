@@ -326,7 +326,9 @@ class LLM:
 
     # -- backends --
 
-    def _qwen_backend(self, system_prompt, history, user_text, *, greedy, max_new_tokens):
+    def _qwen_backend(self, system_prompt, history, user_text, *, greedy, max_new_tokens, cancel=None):
+        """cancel: optional object with is_set() (threading.Event, live_agent_gpu.TurnCancel); once set, generation
+        stops at the next token, like closing the stream."""
         if self.model is None:
             raise RuntimeError("qwen model not loaded (call load(), or it is only a fallback for another backend)")
         from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
@@ -340,10 +342,12 @@ class LLM:
         stop = threading.Event()
 
         class StopWhenClosed(StoppingCriteria):
-            """Ends generation at the next token once the consumer has closed the stream (or it has ended)."""
+            """Ends generation at the next token once the consumer has closed the stream (or it has ended), or the
+            turn was cancelled (step 7: barge-in, Stop button, timeout)."""
 
             def __call__(self, input_ids, scores, **kwargs):
-                return torch.full((input_ids.shape[0],), stop.is_set(), dtype=torch.bool, device=input_ids.device)
+                done = stop.is_set() or (cancel is not None and cancel.is_set())
+                return torch.full((input_ids.shape[0],), done, dtype=torch.bool, device=input_ids.device)
 
         gen = dict(**inputs, streamer=streamer, max_new_tokens=max_new_tokens,
                    stopping_criteria=StoppingCriteriaList([StopWhenClosed()]),
@@ -382,9 +386,10 @@ class LLM:
 
         return self.model_name, chunks()
 
-    def _gemini_backend(self, system_prompt, history, user_text, *, greedy, max_new_tokens):
+    def _gemini_backend(self, system_prompt, history, user_text, *, greedy, max_new_tokens, cancel=None):
         """response_generator._call_llm. It has no sampling / token-limit arguments (Gemini uses its own
-        settings) and keeps at most response_generator.MAX_HISTORY_TURNS pairs itself.
+        settings) and keeps at most response_generator.MAX_HISTORY_TURNS pairs itself. cancel is accepted but cannot
+        stop the one blocking call (its own timeouts bound it); stream_reply drops what comes back once cancelled.
         Its attempts log is passed through: every model that did not answer becomes a failed attempt."""
         models = [self.model_name] if (self.backend == "gemini" and self.model_name) else None
         pairs = list(history or [])[-self.history_turns:] if self.history_turns > 0 else []
@@ -416,6 +421,18 @@ class LLM:
     def stream_reply(self, system_prompt, history, user_text, strategy):
         """Yields clean sentences as they complete. After the last one, self.last_reply holds the same
         dict generate_reply returns. strategy only picks the template if every backend fails."""
+        yield from self._stream_reply(system_prompt, history, user_text, strategy)
+
+    def stream_reply_cancellable(self, system_prompt, history, user_text, strategy, cancel):
+        """stream_reply with a cancel (step 7 of the web plan: barge-in, Stop button, turn timeout). cancel: an object
+        with is_set() (threading.Event, live_agent_gpu.TurnCancel). Once it is set, qwen stops at the next token
+        (StopWhenClosed), no further sentence is yielded, and no other backend or the template is tried: the reply
+        just ends. (stream_reply's own signature stays exactly as it was: tests pin it, P3.)"""
+        yield from self._stream_reply(system_prompt, history, user_text, strategy, cancel=cancel)
+
+    def _stream_reply(self, system_prompt, history, user_text, strategy, cancel=None):
+        cancelled = (lambda: cancel.is_set()) if cancel is not None else (lambda: False)  # noqa: E731
+        extra = {"cancel": cancel} if cancel is not None else {}
         t0 = time.perf_counter()
         info = {"text": "", "sentences": [], "backend": None, "model": None, "fell_back": False,
                 "errors": [], "seconds": 0.0, "first_sentence_seconds": None}
@@ -425,6 +442,8 @@ class LLM:
         chain = self._chain()
         for name in chain:
             got_any, model = False, None
+            if cancelled():
+                break
             try:
                 if name == "template":
                     strat = strategy if strategy in response_generator.TEMPLATES else "NEUTRAL"
@@ -433,8 +452,8 @@ class LLM:
                     fn = self._backends.get(name)
                     if fn is None:
                         raise ValueError(f"unknown backend {name!r}")
-                    model, chunks, internal = _unpack(fn(system_prompt, history, user_text,
-                                                         greedy=False, max_new_tokens=self.max_new_tokens))
+                    model, chunks, internal = _unpack(fn(system_prompt, history, user_text, greedy=False,
+                                                         max_new_tokens=self.max_new_tokens, **extra))
                     info["errors"].extend(internal)
                 sentences, think = SentenceBuffer(), ThinkFilter()
 
@@ -446,15 +465,23 @@ class LLM:
 
                 try:
                     for chunk in chunks:
+                        if cancelled():
+                            break
                         if timing["t_first_token"] is None and chunk:
                             timing["t_first_token"] = time.perf_counter()
                         for s in finished(sentences.feed(think.feed(chunk))):
+                            if cancelled():
+                                break
                             got_any = self._record(info, s, t0)
                             yield s
                 finally:
                     close = getattr(chunks, "close", None)   # stopped early: let the backend stop generating
                     if close is not None:
                         close()
+                if cancelled():                              # cancelled: what is left in the buffer is dropped
+                    info.update(backend=name if got_any else None, model=model if got_any else None,
+                                fell_back=bool(info["errors"]))
+                    break
                 for s in finished(sentences.feed(think.flush()) + sentences.flush()):
                     got_any = self._record(info, s, t0)
                     yield s
@@ -467,6 +494,10 @@ class LLM:
             except Exception as e:  # noqa: BLE001 - every failure is recorded
                 tried_before = bool(info["errors"])
                 info["errors"].extend(_errors_from(name, e, model))
+                if cancelled():      # cancelled meanwhile: no other backend, no template
+                    info.update(backend=name if got_any else None, model=model if got_any else None,
+                                fell_back=tried_before)
+                    break
                 if got_any:          # part of the reply was already spoken: stop here rather than start over
                     info.update(backend=name, model=model, fell_back=tried_before)
                     break

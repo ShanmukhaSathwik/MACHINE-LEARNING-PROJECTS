@@ -64,6 +64,13 @@ Step 9b:
     (end_of_speech_time: the VAD's decision minus the silence it waited for).
     build_vad_detector / build_live_agent (step 4 of the web plan): the --vad detector and the real agent, built the
     same way for the command line and for gpu/server.py (the localhost WebSocket server).
+    Barge-in and turn timeout (step 7 of the web plan; only gpu/server.py uses them, the command line and bench
+    behave exactly as before): run_turn(..., cancel=TurnCancel(), defer_finish=True) and finish_turn(user_id,
+    turn_id, heard_sentences, interrupted, reason). A cancel before the mood update gives status "cancelled"
+    (nothing logged or stored); after it the reply simply ends at the cut. With defer_finish the history append
+    and the log line wait for finish_turn, which keeps only the sentences that started playing: text the user
+    never heard is never logged or added to history. Log fields: interrupted, interrupt_reason,
+    sentences_generated, sentences_heard, heard_seconds, heard_estimated.
 
 CLI (consent is asked once, before anything is loaded and before the mic opens):
     python gpu/live_agent_gpu.py --wav data/my_voice_v2/01_neutral.wav --user sathwik --preset gpu_24gb
@@ -80,6 +87,7 @@ import argparse
 import json
 import re
 import sys
+import threading
 import time
 from collections import deque
 from contextlib import contextmanager
@@ -119,13 +127,25 @@ LOG_FIELDS = (
     "llm_fell_back", "llm_error", "reply", "voice_path", "voice_error", "time_to_first_audio", "tts_tags",
     "stored_memory_id", "fact", "timings", "ser_model", "memory_backend", "min_similarity",
     "latency",
+    "interrupted", "interrupt_reason", "sentences_generated", "sentences_heard", "heard_seconds", "heard_estimated",
 )
+# step 7 of the web plan (barge-in, Stop button, turn timeout; see run_turn / finish_turn):
+#   interrupted         True if the reply was cut (cancelled, or the browser left: "disconnect"), else False
+#   interrupt_reason    one of FINISH_REASONS, or None
+#   sentences_generated audio clips handed to on_audio (what the listener could have heard); None without on_audio
+#   sentences_heard     clips that STARTED playing (finish_turn); None when not known (command line, bench)
+#   heard_seconds       seconds of reply audio played, as reported to finish_turn; None when not known
+#   heard_estimated     True when sentences_heard / heard_seconds were estimated from the clock (estimate_heard),
+#                       False when reported, None when not known
+CANCEL_REASONS = ("barge_in", "stop_button", "timeout")
+FINISH_REASONS = CANCEL_REASONS + ("disconnect",)
 # latency (step 6 of the web plan): one monotonic clock (time.perf_counter) across the turn. Each t_* is seconds after
 # the reference (t_end_of_speech when the caller gave it, else t_turn_start), None if that point was not reached.
 LATENCY_KEYS = ("t_end_of_speech", "t_turn_start", "t_asr_done", "t_ser_done", "t_llm_first_token",
                 "t_first_sentence", "t_first_audio", "t_turn_done")
 # run_turn returns exactly these keys on every exit path (LOG_FIELDS + fields that are never logged).
-#   status          "ok" | "refused" | "repeat" | "delete" | "crisis"
+#   status          "ok" | "refused" | "repeat" | "delete" | "crisis" | "cancelled" (cancelled before the mood update:
+#                   nothing logged or stored, mood unchanged; step 7)
 #   delete_step     "confirm" | "done" | "cancelled" on a delete turn, else None
 #   report          delete_all_my_data's report on delete_step "done", else None
 #   asr_reason      why the user was asked to repeat ("silence", "empty", "no words in the transcript"), else None
@@ -134,7 +154,7 @@ LATENCY_KEYS = ("t_end_of_speech", "t_turn_start", "t_asr_done", "t_ser_done", "
 #   log_file        the session log written to (ok and crisis turns only), else None
 RESULT_FIELDS = LOG_FIELDS + ("log_file", "asr_reason", "report", "delete_step", "audio_produced", "audio_chunks",
                               "on_audio_error")
-STATUSES = ("ok", "refused", "repeat", "delete", "crisis")
+STATUSES = ("ok", "refused", "repeat", "delete", "crisis", "cancelled")
 # The labels the command line, scripted runs and bench_gpu CSVs show for a delete turn (unchanged from step 9b).
 DELETE_STATUS_LABELS = {"confirm": "delete_confirm", "done": "deleted", "cancelled": "delete_cancelled"}
 
@@ -216,6 +236,93 @@ def _load_audio(audio, sr=None):
     if sr is None:
         raise ValueError("sr is required when audio is an array")
     return audio, sr
+
+
+class TurnCancel:
+    """Cancel token for one turn (step 7). cancel(reason) may be called from any thread; the first accepted reason
+    wins and later calls return False. reason: one of CANCEL_REASONS. A crisis reply is protected from voice:
+    run_turn calls protect_from_voice() on a crisis turn, after which cancel("barge_in") is refused (False), so the
+    helpline text is always heard in full; "stop_button" and "timeout" still cancel it.
+    is_set() is what llm_gpu's StopWhenClosed and run_turn's checks read."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self.reason = None
+        self.voice_protected = False
+
+    def cancel(self, reason) -> bool:
+        if reason not in CANCEL_REASONS:
+            raise ValueError(f"cancel reason must be one of {CANCEL_REASONS}, got {reason!r}")
+        with self._lock:
+            if self._event.is_set() or (reason == "barge_in" and self.voice_protected):
+                return False
+            self.reason = reason
+            self._event.set()
+            return True
+
+    def protect_from_voice(self) -> bool:
+        """From now on a barge-in cannot cancel this turn. False if it was already cancelled."""
+        with self._lock:
+            if self._event.is_set():
+                return False
+            self.voice_protected = True
+            return True
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout=None) -> bool:
+        return self._event.wait(timeout)
+
+
+def _until_cancelled(sentences, cancel):
+    """Yields sentences until cancel is set, then closes the source (so the LLM stops generating) and RETURNS.
+    It never raises: speak_iter_with_fallback would take an exception for a CSM failure and speak the rest through
+    the fallback voice. A sentence that arrives after the cancel is dropped."""
+    it = iter(sentences)
+    try:
+        while not cancel.is_set():
+            try:
+                s = next(it)
+            except StopIteration:
+                return
+            if cancel.is_set():
+                return
+            yield s
+    finally:
+        close = getattr(it, "close", None)
+        if close is not None:
+            close()
+
+
+def _fed(sentences, fed):
+    """Passes sentences through, keeping each one in fed (the sentences the voice actually took). Closing it closes
+    the source too (so the LLM stream is closed when the turn is cut)."""
+    try:
+        for s in sentences:
+            fed.append(s)
+            yield s
+    finally:
+        close = getattr(sentences, "close", None)
+        if close is not None:
+            close()
+
+
+def estimate_heard(clip_seconds, t_first_audio, now) -> tuple:
+    """(sentences that had started playing, seconds played) by the clock, when nobody reported it: playback assumed
+    to start at t_first_audio (perf_counter of the first clip handed over) and run back to back. An ESTIMATE: logged
+    with heard_estimated True. No clip handed over -> (0, 0.0)."""
+    if t_first_audio is None or not clip_seconds:
+        return 0, 0.0
+    elapsed = max(0.0, float(now) - float(t_first_audio))
+    started, start = 0, 0.0
+    for seconds in clip_seconds:
+        if start > elapsed:
+            break
+        started += 1
+        start += float(seconds)
+    return started, round(min(elapsed, sum(float(s) for s in clip_seconds)), 3)
 
 
 class Stages:
@@ -339,7 +446,8 @@ class LiveAgent:
     def _state(self, user_id) -> dict:
         if user_id not in self._users:
             self._users[user_id] = {"mood": self.mood_factory(), "history": deque(maxlen=self.history_turns),
-                                    "turns": 0, "consented": False, "pending_delete": False}
+                                    "turns": 0, "consented": False, "pending_delete": False,
+                                    "pending": None}       # a defer_finish turn waiting for finish_turn (step 7)
         return self._users[user_id]
 
     def _consent_ok(self, user_id) -> bool:
@@ -414,13 +522,19 @@ class LiveAgent:
     def _llm_fn(self):
         return self.llm.as_llm_fn() if hasattr(self.llm, "as_llm_fn") else self.llm.complete
 
-    def _reply_sentences(self, system_prompt, history, transcript, strategy, check_in, info):
-        """LLM sentences; the template if the LLM fails (or says nothing) before its first sentence. Never raises."""
+    def _reply_sentences(self, system_prompt, history, transcript, strategy, check_in, info, cancel=None):
+        """LLM sentences; the template if the LLM fails (or says nothing) before its first sentence. Never raises.
+        cancel (step 7): the LLM's stream_reply_cancellable is used when it has one (llm_gpu: stops at the next
+        token); once the cancel is set there is no template either."""
         t0 = time.perf_counter()
         got = False
         stream = None
         try:
-            stream = self.llm.stream_reply(system_prompt, history, transcript, strategy)
+            cancellable = getattr(self.llm, "stream_reply_cancellable", None) if cancel is not None else None
+            if cancellable is not None:
+                stream = cancellable(system_prompt, history, transcript, strategy, cancel)
+            else:
+                stream = self.llm.stream_reply(system_prompt, history, transcript, strategy)
             for s in stream:
                 got = True
                 info["sentences"].append(s)
@@ -438,7 +552,7 @@ class LiveAgent:
             close = getattr(stream, "close", None)
             if close is not None:
                 close()
-        if not got:
+        if not got and not (cancel is not None and cancel.is_set()):
             text = response_generator.generate_reply_template(strategy, transcript, check_in)
             info.update(backend="template", model=None, fell_back=True)
             info["sentences"].append(text)
@@ -455,7 +569,7 @@ class LiveAgent:
                    timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"), transcript=transcript,
                    crisis=False, abstained=False, check_in=False, retrieved_memories=[], tts_tags=[],
                    ser_model=self.ser_model, memory_backend=self.memory_backend, min_similarity=self.min_similarity,
-                   audio_produced=False, audio_chunks=0)
+                   audio_produced=False, audio_chunks=0, interrupted=False)
         return rec
 
     def _voice_fields(self, rec, voice_rec):
@@ -478,31 +592,135 @@ class LiveAgent:
             marks["t_first_audio"] = t_tts + float(ttfa)
 
     def _finish(self, rec, stages, t_start, marks=None) -> dict:
+        self._close_timings(rec, stages, t_start, marks)
+        return self._write_log(rec, stages)
+
+    @staticmethod
+    def _close_timings(rec, stages, t_start, marks=None):
         if marks is not None:
             marks["t_turn_done"] = time.perf_counter()
             rec["latency"] = latency_record(marks)
         rec["timings"] = {**stages.times, "total": round(time.perf_counter() - t_start, 4)}   # "log" itself not in it
+
+    def _write_log(self, rec, stages) -> dict:
         with stages("log"):
             path = self.logger.log(rec["user_id"], {k: rec[k] for k in LOG_FIELDS})
         rec["log_file"] = str(path) if path else None
         return rec
 
-    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None, t_end_of_speech=None) -> dict:
+    # -- step 7: cancelled and deferred turns --
+
+    @staticmethod
+    def _is_cut(cancel) -> bool:
+        return cancel is not None and cancel.is_set()
+
+    def _cancelled_record(self, user_id, transcript, cancel, stages) -> dict:
+        """status "cancelled": the turn stopped before the mood update. Nothing logged or stored, mood unchanged."""
+        rec = self._record(user_id, None, transcript or None, "cancelled")
+        rec.update(reason=f"turn cancelled ({cancel.reason}) before anything was stored", interrupted=True,
+                   interrupt_reason=cancel.reason, timings=dict(stages.times))
+        return rec
+
+    @staticmethod
+    def _cut_fields(rec, cancel, spoken, on_audio, fed=None):
+        """interrupted / interrupt_reason / sentences_generated, and on a cut reply the reply is only what was handed
+        over (on_audio), else what the voice took (fed): never the text the LLM wrote after the cut."""
+        cut = cancel is not None and cancel.is_set()
+        rec.update(interrupted=cut, interrupt_reason=cancel.reason if cut else None,
+                   sentences_generated=len(spoken) if on_audio is not None else None)
+        if cut and on_audio is not None:
+            rec["reply"] = " ".join(t for t, _ in spoken if t)
+        elif cut and fed is not None:
+            rec["reply"] = " ".join(fed)
+
+    def _defer(self, st, rec, stages, transcript, spoken, marks, history) -> dict:
+        """defer_finish=True: keep the turn for finish_turn (history append + log line); return the result now."""
+        st["pending"] = {"turn_id": rec["turn_id"], "rec": rec, "stages": stages, "transcript": transcript,
+                         "spoken": list(spoken), "full_reply": rec["reply"], "history": history,
+                         "t_first_audio": marks.get("t_first_audio")}
+        rec["log_file"] = None
+        return rec
+
+    def _finish_pending(self, user_id):
+        """Safety net: a deferred turn nobody finished is finished now, with heard estimated from the clock."""
+        p = (self._users.get(user_id) or {}).get("pending")
+        if p:
+            heard, seconds = estimate_heard([s for _, s in p["spoken"]], p["t_first_audio"], time.perf_counter())
+            self.finish_turn(user_id, p["turn_id"], heard, heard_seconds=seconds, estimated=True)
+
+    def pending_turn(self, user_id):
+        """turn_id of the deferred turn waiting for finish_turn, or None."""
+        p = (self._users.get(user_id) or {}).get("pending")
+        return p["turn_id"] if p else None
+
+    def finish_turn(self, user_id, turn_id, heard_sentences, interrupted=False, reason=None, heard_seconds=None,
+                    estimated=False):
+        """Finish a turn that run_turn(..., defer_finish=True) left open (step 7): append the HEARD reply to history
+        (ok turns; crisis turns never go to history) and write its one log line. heard_sentences = clips that
+        started playing (clamped to those handed over). The reply logged and kept is only those sentences, unless all
+        of them were heard and nothing was cut (then the reply as written). Text never heard is not logged or kept.
+        interrupted / reason (one of FINISH_REASONS) add to what run_turn recorded (a cancel inside the turn already
+        set them). heard_seconds as reported; estimated=True marks an estimate (estimate_heard).
+        A turn that made no audio (pyttsx3 / printed text) and was not cut keeps its reply text and sentences_heard
+        None (nothing was played, so nothing can be counted); a cut one keeps nothing (sentences_heard 0).
+        Returns the logged result, or None if turn_id is not this user's pending turn (already finished, deleted)."""
+        check_user_id(user_id)
+        if reason is not None and reason not in FINISH_REASONS:
+            raise ValueError(f"reason must be one of {FINISH_REASONS} or None, got {reason!r}")
+        st = self._users.get(user_id)
+        p = st.get("pending") if st else None
+        if not p or p["turn_id"] != turn_id:
+            return None
+        st["pending"] = None
+        rec, spoken = p["rec"], p["spoken"]
+        cut = bool(rec.get("interrupted")) or bool(interrupted) or reason is not None
+        rec.update(interrupted=cut, interrupt_reason=reason or rec.get("interrupt_reason"))
+        if spoken or (cut and rec.get("sentences_generated") == 0):     # cut before any clip: nothing was heard
+            k = max(0, min(int(heard_sentences), len(spoken)))
+            if cut or k < len(spoken):
+                rec["reply"] = " ".join(t for t, _ in spoken[:k] if t)
+            rec.update(sentences_heard=k, heard_estimated=bool(estimated),
+                       heard_seconds=None if heard_seconds is None else round(float(heard_seconds), 3))
+        if p["history"]:
+            st["history"].append((p["transcript"], rec["reply"] or ""))
+        return self._write_log(rec, p["stages"])
+
+    def run_turn(self, user_id, audio, sr=None, *, play=None, on_audio=None, t_end_of_speech=None, cancel=None,
+                 defer_finish=False) -> dict:
         """One turn (order in the module docstring). Returns a dict with exactly RESULT_FIELDS on every path.
         play / on_audio go to the voice for everything spoken this turn (see AgentVoice.speak); None = as before.
         t_end_of_speech: time.perf_counter() value at which the user stopped talking (end_of_speech_time), so the
-        latency log field can say how long the user waited; None (wav files, scripts) = measured from turn start."""
+        latency log field can say how long the user waited; None (wav files, scripts) = measured from turn start.
+
+        Step 7 (gpu/server.py; the command line and bench pass neither, so nothing changes for them):
+        cancel: a TurnCancel. Checked after ASR and after emotion (before the mood update): either gives status
+            "cancelled" with nothing logged or stored and the mood unchanged. During the reply the LLM stops at the
+            next token (llm_gpu), the voice gets no further sentence (_until_cancelled returns, never raises, so the
+            fallback voice is never used for a cut) and clips finished after the cut never reach on_audio. Then the
+            turn ends normally with only what was handed over as the reply; fact extraction (from the USER
+            transcript) still runs, except after a "timeout". A crisis reply is protected from a barge-in.
+        defer_finish: ok and crisis turns keep their history append and log line for finish_turn (heard sentences
+            from the browser); everything else (mood, memory, fact) happens here as usual. An unfinished turn is
+            finished first when the same user's next turn starts (heard estimated, heard_estimated True)."""
         check_user_id(user_id)
+        if cancel is not None and not (callable(getattr(cancel, "is_set", None)) and hasattr(cancel, "reason")):
+            raise ValueError(f"cancel must be a TurnCancel (is_set() and reason), got {cancel!r}")
+        self._finish_pending(user_id)
         t_start = time.perf_counter()
         stages = Stages()
         if t_end_of_speech is not None and not isinstance(t_end_of_speech, (int, float)):
             raise ValueError(f"t_end_of_speech must be a time.perf_counter() value, got {t_end_of_speech!r}")
         marks = {"t_end_of_speech": t_end_of_speech, "t_turn_start": t_start}
+        spoken = []                                    # (sentence text, clip seconds) of each clip handed over
         if on_audio is not None:                       # stamp the first chunk handed over, then pass it on unchanged
             user_on_audio = on_audio
 
             def on_audio(audio_chunk, chunk_sr, text):
+                if cancel is not None and cancel.is_set():
+                    return None                        # cut: a clip finished after the cancel is never handed over
                 marks.setdefault("t_first_audio", time.perf_counter())
+                n = getattr(audio_chunk, "size", None)
+                spoken.append((text, (len(audio_chunk) if n is None else int(n)) / float(chunk_sr or 1)))
                 return user_on_audio(audio_chunk, chunk_sr, text)
 
         # 0. consent
@@ -520,6 +738,8 @@ class LiveAgent:
             asr_out = self.asr.transcribe(y, sr=sr)
             transcript = " ".join(str(asr_out.get("text") or "").split())
         marks["t_asr_done"] = time.perf_counter()
+        if self._is_cut(cancel):                            # step 7: nothing has changed yet
+            return self._cancelled_record(user_id, transcript, cancel, stages)
         if asr_out.get("skipped") or not has_words(transcript):
             voice_rec = self._speak(REPEAT_PROMPT, REPEAT_STRATEGY, play=play, on_audio=on_audio)
             rec = self._record(user_id, None, transcript or None, "repeat")
@@ -543,6 +763,8 @@ class LiveAgent:
         if crisis.get("matched"):
             rec = self._record(user_id, turn_id, transcript, "crisis")
             strategy = self.safety.SAFE_STRATEGY
+            if cancel is not None:
+                cancel.protect_from_voice()                 # the helpline text is always heard in full
             rec.update(crisis=True, crisis_phrase=crisis.get("phrase"), strategy=strategy,
                        reason=f"crisis phrase {crisis.get('phrase')!r} matched: fixed safe response, "
                               "emotion / mood / memory / LLM skipped",
@@ -553,6 +775,11 @@ class LiveAgent:
                                         on_audio=on_audio)
             self._voice_fields(rec, voice_rec)
             self._mark_first_audio(marks, t_tts, voice_rec)
+            if cancel is not None or on_audio is not None:
+                self._cut_fields(rec, cancel, spoken, on_audio)
+            if defer_finish:
+                self._close_timings(rec, stages, t_start, marks)
+                return self._defer(st, rec, stages, transcript, spoken, marks, history=False)
             return self._finish(rec, stages, t_start, marks)      # no memory, no history
 
         rec = self._record(user_id, turn_id, transcript, "ok")
@@ -563,6 +790,9 @@ class LiveAgent:
             probs = {c: float(v) for c, v in emo["probs"].items()}
             confidence, margin = top1_margin(probs)
         marks["t_ser_done"] = time.perf_counter()
+        if self._is_cut(cancel):                            # step 7: before the mood update, nothing is stored
+            st["turns"] -= 1                                # this turn never happened: no gap in the turn ids
+            return self._cancelled_record(user_id, transcript, cancel, stages)
 
         # 4. abstain gate (threshold: brain.tau_conf, held by the MoodManagerV2 built from the config)
         mood = st["mood"]
@@ -595,34 +825,46 @@ class LiveAgent:
 
         # 8. LLM (first sentence) -> 9. TTS (the rest of the stream feeds the voice as it arrives)
         info = {"sentences": [], "backend": None, "model": None, "fell_back": False, "error": None, "seconds": None}
+        fed = []                                        # sentences the voice took (step 7: a cut reply)
         with stages("llm"):
             sentences = self._reply_sentences(system_prompt, list(st["history"]), transcript, strategy, check_in,
-                                              info)
-            first = next(sentences)                     # never StopIteration: the template stands in
+                                              info, cancel=cancel)
+            if cancel is not None:                      # stops handing sentences over once cancelled; never raises
+                sentences = _fed(_until_cancelled(sentences, cancel), fed)
+            # never None without a cancel (the template stands in); None = cancelled before the first sentence
+            first = next(sentences, None)
         marks["t_first_sentence"] = time.perf_counter()
         # set by llm_gpu.LLM.stream_reply for this reply (None for the template, or an LLM without it)
         marks["t_llm_first_token"] = (getattr(self.llm, "last_stream_timing", None) or {}).get("t_first_token")
         t_tts = time.perf_counter()
         with stages("tts"):
-            voice_rec = self._speak(chain([first], sentences), strategy, play=play, on_audio=on_audio)
+            voice_rec = ({} if first is None else
+                         self._speak(chain([first], sentences), strategy, play=play, on_audio=on_audio))
             for _ in sentences:                         # a voice that stopped early: still finish the reply text
-                pass
+                pass                                    # (with a cancel: ends at once and closes the LLM stream)
         reply = " ".join(info["sentences"])
         rec.update(reply=reply, llm_backend=info["backend"], llm_model=info["model"],
                    llm_fell_back=info["fell_back"], llm_error=info["error"])
         self._voice_fields(rec, voice_rec)
         self._mark_first_audio(marks, t_tts, voice_rec)
+        if cancel is not None or on_audio is not None:
+            self._cut_fields(rec, cancel, spoken, on_audio, fed)
 
-        # 10. fact extraction from the USER transcript only
+        # 10. fact extraction from the USER transcript only (skipped after a timeout: step 7)
         with stages("extract"):
             importance, spike = importance_from_turn(probs, abstained, self.cfg["memory"])
-            fact = self.extract_fn(transcript, self._llm_fn(), emotional_spike=spike)
-            if fact:
-                snapshot = {"strategy": strategy, "mode": profile["mode"], "abstained": abstained, "mood": vector}
-                rec["stored_memory_id"] = self.memory.store(user_id, fact, turn_id, snapshot, importance)
-                rec["fact"] = fact
+            if not (self._is_cut(cancel) and cancel.reason == "timeout"):
+                fact = self.extract_fn(transcript, self._llm_fn(), emotional_spike=spike)
+                if fact:
+                    snapshot = {"strategy": strategy, "mode": profile["mode"], "abstained": abstained,
+                                "mood": vector}
+                    rec["stored_memory_id"] = self.memory.store(user_id, fact, turn_id, snapshot, importance)
+                    rec["fact"] = fact
 
-        st["history"].append((transcript, reply))
+        if defer_finish:
+            self._close_timings(rec, stages, t_start, marks)
+            return self._defer(st, rec, stages, transcript, spoken, marks, history=True)
+        st["history"].append((transcript, rec["reply"]))
         return self._finish(rec, stages, t_start, marks)
 
 

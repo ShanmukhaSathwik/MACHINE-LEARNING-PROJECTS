@@ -454,6 +454,8 @@ def test_integration_qwen3_06b_cpu():
 # ---------------------------------------------------------------- step 6: the Qwen producer / consumer
 
 import threading  # noqa: E402
+
+import numpy as np  # noqa: E402
 import time  # noqa: E402
 
 WORDS = "Hello there my friend. How are you feeling today? I am here for you. "
@@ -566,3 +568,98 @@ def test_a_live_agent_turn_on_the_threaded_llm_finishes_and_the_thread_is_gone(t
     assert r["status"] == "ok" and r["reply"] == SENTENCES[0] and "device-side assert" in r["llm_error"]
     assert w.log_lines()[-1]["latency"]["t_llm_first_token"] is not None
     assert not model.thread.is_alive()
+
+
+# ---------------------------------------------------------------- step 7: cancel (barge-in, Stop button, timeout)
+
+def test_cancel_mid_reply_stops_generation_at_the_next_token_and_tries_nothing_else():
+    model = ThreadedFakeModel(len(WORDS.split()), delay=0.02, repeat=20)   # ~300 tokens, ~6 s if not stopped
+    llm = threaded_llm(model)
+    gemini = llm._backends["gemini"]
+    cancel = threading.Event()
+    stream = llm.stream_reply_cancellable("SYS", [], "hi", "NEUTRAL", cancel)
+    assert next(stream) == SENTENCES[0]
+    t0 = time.perf_counter()
+    cancel.set()                                                  # e.g. the user started talking
+    assert list(stream) == []                                     # nothing more, no fallback, no template
+    assert time.perf_counter() - t0 < 2.0
+    assert model.stopped_early and not model.thread.is_alive() and model.produced < 40
+    assert gemini.calls == [] and llm.last_reply["backend"] == "qwen"
+    assert llm.last_reply["text"] == SENTENCES[0]
+
+
+def test_stop_when_closed_reads_the_cancel_even_while_the_stream_is_still_open():
+    model = ThreadedFakeModel(len(WORDS.split()), delay=0.02, repeat=20)
+    llm = threaded_llm(model)
+    cancel = threading.Event()
+    _, chunks = llm._qwen_backend("SYS", [], "hi", greedy=False, max_new_tokens=500, cancel=cancel)
+    next(chunks)
+    cancel.set()                                                  # not closed: StopWhenClosed sees the cancel
+    deadline = time.perf_counter() + 2.0
+    while model.thread.is_alive() and time.perf_counter() < deadline:
+        time.sleep(0.01)
+    assert model.stopped_early and not model.thread.is_alive()
+    chunks.close()
+
+
+def test_cancel_before_the_reply_starts_calls_no_backend_and_no_template():
+    model = ThreadedFakeModel(len(WORDS.split()))
+    llm = threaded_llm(model)
+    cancel = threading.Event()
+    cancel.set()
+    assert list(llm.stream_reply_cancellable("SYS", [], "hi", "NEUTRAL", cancel)) == []
+    assert model.thread is None and llm._backends["gemini"].calls == []
+    assert llm.last_reply["backend"] is None and llm.last_reply["sentences"] == []
+
+
+def test_a_failing_backend_after_a_cancel_does_not_fall_back():
+    llm = make_llm()
+    cancel = threading.Event()
+
+    def qwen(system_prompt, history, user_text, *, greedy, max_new_tokens, cancel=None):
+        def chunks():
+            yield "First part, still going"
+            cancel.set()
+            raise RuntimeError("stopped mid-way")
+        return "qwen-x", chunks()
+
+    llm._backends["qwen"], llm._backends["gemini"] = qwen, answer("Gemini would answer.")
+    assert list(llm.stream_reply_cancellable("SYS", [], "hi", "NEUTRAL", cancel)) == []   # no sentence finished
+    assert llm._backends["gemini"].calls == []
+    assert any("stopped mid-way" in e["error"] for e in llm.last_reply["errors"])
+
+
+def test_without_a_cancel_nothing_changes_and_stream_reply_keeps_its_signature():
+    llm = make_llm()
+    llm._backends["qwen"] = answer("", chunks=["That sou", "nds hard. I'm here", " with you."])
+    assert list(llm.stream_reply("SYS", [], "I failed", "VALIDATE")) == ["That sounds hard.", "I'm here with you."]
+    params = list(inspect.signature(LLM.stream_reply_cancellable).parameters)
+    assert params == ["self", "system_prompt", "history", "user_text", "strategy", "cancel"]   # P3: no emotion
+
+
+def test_a_cancelled_live_agent_turn_on_the_threaded_llm_leaves_no_thread(tmp_path):
+    import live_agent_gpu
+    from test_live_agent import World
+
+    w = World(tmp_path)
+    model = ThreadedFakeModel(len(WORDS.split()), delay=0.01, repeat=20)
+    w.agent.llm = threaded_llm(model)
+    w.asr.text = "Today was a long day."
+    token = live_agent_gpu.TurnCancel()
+    threads_before = {t.ident for t in threading.enumerate()}
+
+    class CancelAfterFirst:                                       # a voice that is cut after its first sentence
+        def speak(self, sentences, strategy, crisis=False, play=None, on_audio=None):
+            got = []
+            for s in sentences:
+                got.append(s)
+                on_audio(np.zeros(2400, dtype=np.float32), 24000, s)
+                token.cancel("barge_in")
+            return {"path": "csm", "error": None, "stats": None, "audio_produced": True, "audio_chunks": len(got)}
+
+    w.agent.voice = CancelAfterFirst()
+    r = w.agent.run_turn("alice", (np.zeros(16000, dtype=np.float32), 16000), play=False,
+                         on_audio=lambda *a: None, cancel=token)
+    assert r["status"] == "ok" and r["reply"] == SENTENCES[0] and r["interrupted"] is True
+    assert model.stopped_early and not model.thread.is_alive()
+    assert {t.ident for t in threading.enumerate() if t.is_alive()} <= threads_before   # no thread left behind
