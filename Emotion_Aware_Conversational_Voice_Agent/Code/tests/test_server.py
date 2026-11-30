@@ -1583,3 +1583,44 @@ def test_debug_payload_never_invents_values():
     odd = server.debug_payload({**blank, "crisis": True, "crisis_phrase": "end it all",
                                 "reason": "matched END IT ALL somewhere"})      # an unexpected reason format
     assert odd["reason"] == server.CRISIS_REASON_FALLBACK and "end it all" not in json.dumps(odd).lower()
+
+
+# ---------------------------------------------------------------- step 8, stage 4: the page (static checks)
+
+def test_the_page_has_the_memory_and_delete_dialogs_and_disabled_header_buttons(world):
+    html = world.client.get("/").text
+    for button in ('id="open-memories"', 'id="open-delete-all"'):
+        tag = re.search(rf"<button[^>]*{button}[^>]*>", html).group(0)
+        assert "disabled" in tag, tag                       # enabled only by ready.features (an older server: never)
+    assert re.search(r'<dialog id="memories-dialog"[^>]*>', html) and re.search(r'<dialog id="delete-dialog"[^>]*>', html)
+    for text in ("What I remember", "Mic paused while this is open.", "Delete all my data?",
+                 "Delete everything I remember about you and your session logs? This ends the conversation.",
+                 "Delete everything", "Cancel", 'id="memories-list"', 'id="memories-note"', 'id="delete-confirm"'):
+        assert text in html, text
+    for row in ('id="why-reason"', 'id="why-mood-target"', 'id="why-abstained"', 'id="why-conf"', 'id="why-memories"'):
+        assert row in html, row
+    for c in ("neutral", "happy", "angry", "sad"):
+        assert f'id="why-mood-{c}"' in html and f'id="why-mood-{c}-fill"' in html and f'id="why-mood-{c}-meter"' in html
+    assert 'id="why-mood"' not in html                     # the old single mood meter is gone
+
+
+def test_the_page_script_wires_the_step_8_features_to_the_protocol():
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    protocol_js = (WEB_DIR / "protocol.js").read_text(encoding="utf-8")
+    for needle in ('send({ type: "list_memories" })', 'send({ type: "delete_memory", memory_id: item.id })',
+                   'send({ type: "delete_all", confirm: true })', 'case "memories"', 'case "memory_deleted"',
+                   'case "data_deleted"', "deletedNoticeText(counts)", "debugView(m.debug, m)", "paused: s.paused",
+                   'hint = "Mic paused"', "s.features.includes(feature)", '"memory_failed"', '"delete_failed"',
+                   'addEventListener("close", pauseForDialog)', "MEMORY_NOTE"):
+        assert needle in app_js, needle
+    assert app_js.count('type: "delete_all"') == 1          # only from the confirmation dialog's button
+    confirm_body = app_js.split("function confirmDeleteAll()", 1)[1].split("\n}\n", 1)[0]
+    assert 'type: "delete_all"' in confirm_body
+    for text in ("Crisis override: fixed safe reply; emotion, mood, memory and LLM skipped",
+                 "I don't remember anything about you yet.",
+                 "Deleting a fact removes it from memory. Earlier lines in this session's log may still \"\n"
+                 "  + \"contain it until you use Delete all my data, and the current conversation may still contain "
+                 "what you said."):
+        assert text in protocol_js, text
+    # the microphone is still only requested by "Start talking" (step 5's check, unchanged by step 8)
+    assert "getUserMedia" not in app_js and app_js.count("mic.start()") == 1

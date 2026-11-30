@@ -246,6 +246,30 @@ input[type="checkbox"]:focus-visible { outline-offset: 2px; }
 .memories li:not(.muted) { padding: 10px 12px; border-radius: 14px; background: rgba(255, 255, 255, 0.8);
                             border: 1px solid var(--card-border); color: var(--body); }
 
+/* step 8: reason, the four mood bars, recalled memories with similarity, the crisis override */
+.why dd.why-reason { display: block; color: var(--body); font-size: 0.92rem; line-height: 1.45; overflow-wrap: anywhere; }
+.why dd.why-reason.crisis { color: var(--wine); font-weight: 600; }
+.chip-crisis { background: var(--wine); color: var(--on-wine); }
+.why dd.mood-bars { flex-direction: column; align-items: stretch; gap: 8px; }
+.mood-bar { display: grid; grid-template-columns: 4.5em 1fr 3em; align-items: center; gap: 10px; }
+.mood-name { color: var(--muted); font-size: 0.85rem; }
+.memories .similarity { display: block; margin-top: 4px; color: var(--muted-2); font-size: 0.8rem; }
+
+/* ---------------------------------------------------------------- step 8 dialogs */
+
+.dialog { width: calc(100% - 32px); max-width: 560px; padding: clamp(22px, 4vw, 32px); border: 1px solid var(--card-border);
+          border-radius: var(--radius); background: #FFFBF6; color: var(--text); box-shadow: var(--shadow); }
+.dialog::backdrop { background: rgba(43, 29, 24, 0.35); }
+.dialog .actions { margin-top: 20px; }
+.mic-paused { display: inline-block; margin-top: 10px; padding: 4px 12px; border-radius: 999px;
+              background: rgba(122, 46, 58, 0.08); color: var(--wine); font-weight: 600; }
+#memories-status { margin-top: 14px; }
+#memories-status:empty { display: none; }
+.memory-page { max-height: 50vh; overflow-y: auto; }
+.memory-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.memory-item .btn { flex: none; padding: 0 14px; }
+.memory-note { margin-top: 14px; line-height: 1.45; }
+
 /* ---------------------------------------------------------------- phone width */
 
 /* shorter windows (a 768 px screen leaves about 650 px for the page): tighter spacing around the circle */

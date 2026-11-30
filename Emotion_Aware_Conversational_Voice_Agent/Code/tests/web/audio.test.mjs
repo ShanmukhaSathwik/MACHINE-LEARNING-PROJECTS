@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 
 import { Downsampler, FRAME_SAMPLES, TARGET_RATE } from "../../gpu/web/mic-worklet.js";
 import { heardUpTo, int16ToFloat32, nextStart, MIN_AHEAD, Player } from "../../gpu/web/audio.js";
-import { AudioPairer, canSendFrame, finalBubbleText, formatStrategy, isValidUserId, parseReady, playbackReport }
-  from "../../gpu/web/protocol.js";
+import { AudioPairer, CRISIS_LABEL, MEMORY_NOTE, NA, NO_MEMORIES_TEXT, canSendFrame, debugView, deletedNoticeText,
+  finalBubbleText, formatStrategy, isValidUserId, memoriesModel, parseReady, playbackReport } from "../../gpu/web/protocol.js";
 
 function sine(rate, seconds, freq, amp = 0.5) {
   const n = Math.round(rate * seconds);
@@ -224,4 +224,107 @@ test("playback reports and the heard bubble text", () => {
   assert.equal(finalBubbleText({ interrupted: false, reply: "All of it." }), "All of it.");
   assert.equal(finalBubbleText({ interrupted: false, reply: "" }), null);
   assert.equal(finalBubbleText(null), null);
+});
+
+// ---------------------------------------------------------------- step 8: debug panel, memory page, mic paused
+
+const OK_DEBUG = {
+  crisis: false, reason: "sad 0.55 >= 0.50 for 2 turns -> EMPATHETIC", strategy: "EMPATHETIC", mode: "EMPATHETIC",
+  abstained: false, confidence: 0.8234, check_in: false,
+  mood_scores: { neutral: 0.2, happy: 0.05, angry: 0.1, sad: 0.65 }, mood_target: "EMPATHETIC",
+  retrieved: [{ memory_id: "m1", fact: "The user has an exam on Monday.", similarity: 0.4271, score: 0.4271 }],
+};
+const NULL_DEBUG = { crisis: false, reason: null, strategy: null, mode: null, abstained: null, confidence: null,
+  check_in: null, mood_scores: null, mood_target: null, retrieved: null };
+
+test("debugView: an ok turn shows its real values, the four mood bars and memories with similarity", () => {
+  const v = debugView(OK_DEBUG);
+  assert.equal(v.crisis, false);
+  assert.equal(v.strategy, "Empathetic");
+  assert.equal(v.reason, OK_DEBUG.reason);
+  assert.equal(v.abstained, "No");                                   // a real false from the server
+  assert.deepEqual(v.confidence, { pct: 82, text: "82%" });
+  assert.deepEqual(v.mood.map((b) => [b.name, b.pct, b.text]),
+    [["neutral", 20, "20%"], ["happy", 5, "5%"], ["angry", 10, "10%"], ["sad", 65, "65%"]]);
+  assert.equal(v.moodTarget, "Empathetic");
+  assert.deepEqual(v.memories, [{ fact: "The user has an exam on Monday.", similarity: "0.43" }]);
+  assert.equal(v.memoriesText, null);
+  assert.equal(debugView({ ...OK_DEBUG, abstained: true }).abstained, "Yes");
+  assert.equal(debugView({ ...OK_DEBUG, retrieved: [] }).memoriesText, "None");     // retrieval ran, found none
+});
+
+test("debugView: every null is n/a: never No, never 0%, never a made-up number", () => {
+  for (const d of [NULL_DEBUG, { ...NULL_DEBUG, reason: "stub agent: canned reply", strategy: "NEUTRAL" }]) {
+    const v = debugView(d);
+    assert.equal(v.abstained, NA);
+    assert.deepEqual(v.confidence, { pct: null, text: NA });
+    assert.ok(v.mood.every((b) => b.pct === null && b.text === NA));
+    assert.equal(v.moodTarget, NA);
+    assert.equal(v.memories, null);
+    assert.equal(v.memoriesText, NA);
+    assert.ok(!JSON.stringify(v).includes("0%") && !JSON.stringify(v).includes('"No"'));
+  }
+  const stub = debugView({ ...NULL_DEBUG, reason: "stub agent: canned reply", strategy: "NEUTRAL" });
+  assert.equal(stub.strategy, "Neutral");
+  assert.equal(stub.reason, "stub agent: canned reply");
+  assert.equal(debugView(NULL_DEBUG).strategy, NA);                 // repeat / delete turns: no strategy either
+  assert.equal(debugView(NULL_DEBUG).reason, NA);
+  assert.equal(debugView({ ...NULL_DEBUG, confidence: 0 }).confidence.text, "0%");  // a real 0 is shown as 0%
+});
+
+test("debugView: a crisis turn shows the override label and n/a for emotion and memory", () => {
+  const v = debugView({ ...NULL_DEBUG, crisis: true, strategy: "NEUTRAL",
+    reason: "crisis phrase matched: fixed safe response, emotion / mood / memory / LLM skipped" });
+  assert.equal(v.crisis, true);
+  assert.equal(v.strategy, "Safety");
+  assert.equal(v.reason, CRISIS_LABEL);
+  assert.equal(CRISIS_LABEL, "Crisis override: fixed safe reply; emotion, mood, memory and LLM skipped");
+  assert.equal(v.abstained, NA);
+  assert.ok(v.mood.every((b) => b.text === NA));
+  assert.equal(v.memoriesText, NA);
+});
+
+test("debugView: an older server without debug falls back to turn_result's own strategy and crisis only", () => {
+  const v = debugView(undefined, { strategy: "CALMING", crisis: false });
+  assert.equal(v.strategy, "Calming");
+  assert.equal(v.reason, NA);
+  assert.equal(v.abstained, NA);
+  assert.equal(debugView(null, { crisis: true }).reason, CRISIS_LABEL);
+  assert.equal(debugView(undefined, {}).strategy, NA);               // nothing yet (start of the conversation)
+});
+
+test("memoriesModel: newest first, only well-formed facts, and an empty state", () => {
+  const m = memoriesModel([
+    { memory_id: "a", fact: "The user likes pizza.", timestamp: "2026-11-29T10:00:00+00:00" },
+    { memory_id: "b", fact: "The user has an exam on Monday.", timestamp: "2026-11-29T11:00:00+00:00" },
+    { memory_id: "", fact: "no id" }, { memory_id: "c", fact: "   " }, null, { fact: "no id at all" },
+  ]);
+  assert.equal(m.empty, false);
+  assert.deepEqual(m.items.map((i) => i.id), ["b", "a"]);
+  assert.deepEqual(memoriesModel([]), { empty: true, emptyText: NO_MEMORIES_TEXT, items: [] });
+  assert.equal(memoriesModel(undefined).empty, true);
+  assert.equal(NO_MEMORIES_TEXT, "I don't remember anything about you yet.");
+  assert.ok(MEMORY_NOTE.startsWith("Deleting a fact removes it from memory. Earlier lines in this session's log"));
+  assert.ok(MEMORY_NOTE.endsWith("the current conversation may still contain what you said."));
+});
+
+test("deletedNoticeText: the real counts, and the old text when no counts came", () => {
+  assert.equal(deletedNoticeText({ facts_removed: 3, logs_removed: 1, logs_skipped: 0 }),
+    "Removed 3 remembered facts and 1 session log. The conversation has ended.");
+  assert.equal(deletedNoticeText({ facts_removed: 1, logs_removed: 2, logs_skipped: 1 }),
+    "Removed 1 remembered fact and 2 session logs. 1 log file was kept because git tracks it (or git could not check). "
+    + "The conversation has ended.");
+  assert.match(deletedNoticeText({ facts_removed: 0, logs_removed: 0, logs_skipped: 2 }), /2 log files were kept/);
+  assert.equal(deletedNoticeText(null),
+    "Everything stored about you has been removed and the conversation has ended.");
+});
+
+test("the mic gate: a dialog pauses the mic in every mode, and closing it resumes", () => {
+  const base = { open: true, muted: false, ended: false, phase: "listening", playing: false, gate: null };
+  for (const bargeIn of [true, false]) {
+    assert.equal(canSendFrame({ ...base, bargeIn, paused: true }), false);
+    assert.equal(canSendFrame({ ...base, bargeIn, paused: false }), true);
+  }
+  assert.equal(canSendFrame({ ...base, bargeIn: true, playing: true, paused: true }), false);   // no barge-in either
+  assert.equal(canSendFrame({ ...base, bargeIn: true, playing: true }), true);    // without a dialog: unchanged
 });

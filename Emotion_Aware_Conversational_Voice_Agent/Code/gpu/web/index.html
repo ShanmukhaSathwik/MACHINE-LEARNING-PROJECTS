@@ -63,8 +63,9 @@
         </div>
       </div>
       <nav class="top-actions" aria-label="Your data">
-        <button type="button" class="btn btn-ghost" disabled title="Coming in a later step">What I remember</button>
-        <button type="button" class="btn btn-ghost" disabled title="Coming in a later step">Delete all my data</button>
+        <!-- enabled by app.js only when the server lists the feature in ready.features (an older server: disabled) -->
+        <button type="button" id="open-memories" class="btn btn-ghost" disabled title="Not available yet">What I remember</button>
+        <button type="button" id="open-delete-all" class="btn btn-ghost" disabled title="Not available yet">Delete all my data</button>
       </nav>
     </header>
 
@@ -109,10 +110,32 @@
             <dd><span id="why-strategy" class="chip chip-empty">n/a</span></dd>
           </div>
           <div class="why-row">
-            <dt>Mood</dt>
-            <dd>
-              <div class="meter mood" role="img" id="why-mood-meter" aria-label="Mood: n/a"><span id="why-mood-fill"></span></div>
-              <span id="why-mood" class="meter-value">n/a</span>
+            <dt>Reason</dt>
+            <dd id="why-reason" class="why-reason">n/a</dd>
+          </div>
+          <div class="why-row">
+            <dt>Mood <span class="muted">(target: <span id="why-mood-target">n/a</span>)</span></dt>
+            <dd class="mood-bars">
+              <div class="mood-bar">
+                <span class="mood-name">Neutral</span>
+                <div class="meter mood" role="img" id="why-mood-neutral-meter" aria-label="Mood neutral: n/a"><span id="why-mood-neutral-fill"></span></div>
+                <span id="why-mood-neutral" class="meter-value">n/a</span>
+              </div>
+              <div class="mood-bar">
+                <span class="mood-name">Happy</span>
+                <div class="meter mood" role="img" id="why-mood-happy-meter" aria-label="Mood happy: n/a"><span id="why-mood-happy-fill"></span></div>
+                <span id="why-mood-happy" class="meter-value">n/a</span>
+              </div>
+              <div class="mood-bar">
+                <span class="mood-name">Angry</span>
+                <div class="meter mood" role="img" id="why-mood-angry-meter" aria-label="Mood angry: n/a"><span id="why-mood-angry-fill"></span></div>
+                <span id="why-mood-angry" class="meter-value">n/a</span>
+              </div>
+              <div class="mood-bar">
+                <span class="mood-name">Sad</span>
+                <div class="meter mood" role="img" id="why-mood-sad-meter" aria-label="Mood sad: n/a"><span id="why-mood-sad-fill"></span></div>
+                <span id="why-mood-sad" class="meter-value">n/a</span>
+              </div>
             </dd>
           </div>
           <div class="why-row">
@@ -132,6 +155,26 @@
       </aside>
     </div>
   </div>
+
+  <!-- Step 8 dialogs. While one is open the microphone is paused (no audio reaches the server). -->
+  <dialog id="memories-dialog" class="dialog" aria-labelledby="memories-title">
+    <h2 id="memories-title" class="card-title">What I remember</h2>
+    <p class="mic-paused small">Mic paused while this is open.</p>
+    <p id="memories-status" class="muted" aria-live="polite">Loading&hellip;</p>
+    <ul id="memories-list" class="memories memory-page"></ul>
+    <p id="memories-note" class="muted small memory-note"></p>
+    <div class="actions"><button type="button" id="memories-close" class="btn btn-primary">Close</button></div>
+  </dialog>
+
+  <dialog id="delete-dialog" class="dialog" aria-labelledby="delete-title">
+    <h2 id="delete-title" class="card-title">Delete all my data?</h2>
+    <p class="lead">Delete everything I remember about you and your session logs? This ends the conversation.</p>
+    <p class="mic-paused small">Mic paused while this is open.</p>
+    <div class="actions">
+      <button type="button" id="delete-confirm" class="btn btn-primary">Delete everything</button>
+      <button type="button" id="delete-cancel" class="btn btn-ghost">Cancel</button>
+    </div>
+  </dialog>
 
   <!-- Messages: declined, busy, connection lost, session ended, microphone problems -->
   <main id="screen-notice" class="screen screen-center" hidden>

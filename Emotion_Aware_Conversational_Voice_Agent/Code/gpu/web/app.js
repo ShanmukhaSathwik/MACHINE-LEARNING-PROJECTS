@@ -1,13 +1,13 @@
-// app.js - Voice Companion page (step 5; barge-in, Stop and turn timeout: step 7): consent screen, conversation
-// screen, /ws protocol, UI state. Protocol: gpu/server.py docstring. Nothing is requested from the microphone until
-// "Start talking".
+// app.js - Voice Companion page (step 5; barge-in, Stop and turn timeout: step 7; memory page, delete all and the
+// debug panel: step 8): consent screen, conversation screen, /ws protocol, UI state. Protocol: gpu/server.py
+// docstring. Nothing is requested from the microphone until "Start talking".
 //
 // Turns are matched by the connection's turn number (turn_id in thinking / audio / interrupted / turn_final /
 // playback). turn_result.turn_id is the agent's log id only: turn_results come in turn order, so each one belongs to
 // the oldest turn still waiting for it (a timed-out turn gets none).
 
-import { AudioPairer, canSendFrame, finalBubbleText, formatStrategy, isValidUserId, parseReady, playbackReport }
-  from "./protocol.js";
+import { AudioPairer, MEMORY_NOTE, NA, canSendFrame, debugView, deletedNoticeText, finalBubbleText, isValidUserId,
+  memoriesModel, parseReady, playbackReport } from "./protocol.js";
 import { MicCapture, Player, int16ToFloat32 } from "./audio.js";
 
 const RESUME_DELAY_MS = 300;     // barge-in off only: after the reply stops playing, wait this long before mic frames
@@ -40,7 +40,14 @@ const s = {
   turnId: null,          // the turn the server is working on (thinking.turn_id)
   localTurn: 0,          // numbering for an older server that sends no turn_id
   dropTurns: new Set(),  // turns whose remaining audio is ignored (Stop pressed, or interrupted)
+  features: [],          // ready.features: "memories", "delete_all", "debug" (step 8)
+  paused: false,         // a memory / delete-all dialog is open: the mic sends nothing
+  deleting: false,       // delete_all was sent: waiting for data_deleted + session_end
+  deletedCounts: null,   // data_deleted, for the "Your data was deleted" notice
+  memoryNote: null,      // "That fact was already gone." for the next memories list
 };
+
+const FEATURE_BUTTONS = [["open-memories", "memories"], ["open-delete-all", "delete_all"]];
 
 // ---------------------------------------------------------------- screens
 
@@ -131,6 +138,10 @@ function micErrorText(e) {
 function teardown() {
   clearTimeout(s.gate);
   s.gate = null;
+  for (const id of ["memories-dialog", "delete-dialog"]) if ($(id).open) $(id).close();
+  s.paused = false;
+  s.features = [];
+  setFeatureButtons();
   if (s.ws) {
     s.closing = true;
     try { s.ws.close(1000, "conversation ended"); } catch (e) { /* already closed */ }
@@ -182,7 +193,7 @@ function onFrame(buf) {
 function canSend() {
   return canSendFrame({
     open: Boolean(s.ws && s.ws.readyState === WebSocket.OPEN), muted: s.muted, ended: Boolean(s.ended),
-    bargeIn: s.bargeIn, phase: s.phase, playing: Boolean(s.player && s.player.playing), gate: s.gate,
+    paused: s.paused, bargeIn: s.bargeIn, phase: s.phase, playing: Boolean(s.player && s.player.playing), gate: s.gate,
   });
 }
 
@@ -226,6 +237,15 @@ function onMessage(data) {
     case "turn_final":
       onTurnFinal(m);
       break;
+    case "memories":
+      renderMemories(m.facts);
+      break;
+    case "memory_deleted":
+      s.memoryNote = m.deleted === true ? null : "That fact was already gone.";   // shown with the fresh list
+      break;
+    case "data_deleted":
+      s.deletedCounts = m;
+      break;
     case "session_end":
       endSession(m.reason);
       return;
@@ -243,6 +263,8 @@ function onReady(m) {
   const r = parseReady(m);
   s.bargeIn = r.bargeIn;
   s.reports = r.reports;
+  s.features = Array.isArray(m.features) ? m.features.filter((f) => typeof f === "string") : [];
+  setFeatureButtons();
   if (r.note) $("tip").textContent = `Interrupting me by voice is off (${r.note}). ${TIP}`;
   else if (r.bargeIn) $("tip").textContent = `You can interrupt me by talking. ${TIP}`;
   else $("tip").textContent = TIP;
@@ -340,6 +362,14 @@ function onError(m) {
   } else if (m.code === "turn_timeout") {
     addBubble("agent", "That took me too long, so I stopped. Please say that again.");
     s.hint = "Go ahead, I'm listening.";
+  } else if (m.code === "memory_failed") {
+    $("memories-status").textContent = "The memory store did not answer. Please try again.";
+    for (const b of $("memories-list").querySelectorAll("button")) b.disabled = false;
+  } else if (m.code === "delete_failed") {
+    s.deleting = false;
+    $("delete-confirm").disabled = $("delete-cancel").disabled = false;
+    $("delete-confirm").textContent = "Delete everything";
+    addBubble("agent", "Deleting your data failed, so nothing was removed. Please try again.");
   } else if (m.code === "bad_audio" || m.code === "bad_message") {
     console.warn("server:", m.message);
   }
@@ -356,10 +386,10 @@ function endSession(reason) {
 
 function finishEnd() {
   const reason = s.ended;
+  const counts = s.deletedCounts;          // data_deleted (button or spoken "delete all my data"), if sent
   teardown();
   if (reason === "deleted") {
-    showNotice("Your data was deleted", "Everything stored about you has been removed and the conversation has ended.",
-      [BACK]);
+    showNotice("Your data was deleted", deletedNoticeText(counts), [BACK]);
   } else if (reason === "refused") {
     showNotice("Consent is needed", "The conversation ended because there is no consent on record. Start again to give it.",
       [BACK]);
@@ -463,6 +493,7 @@ function render() {
     mode = "listening"; status = "Listening";
     hint = s.muted ? "Your microphone is muted." : (s.hint || "Go ahead, I'm listening.");
   }
+  if (s.paused) hint = "Mic paused";
   $("orb").dataset.mode = mode;
   if (s.status !== status) { $("status").textContent = status; s.status = status; }
   $("hint").textContent = hint;
@@ -494,51 +525,123 @@ function resetConversation() {
   refreshEmpty();
   Object.assign(s, { phase: "connecting", muted: false, ended: null, hint: null, capped: false, status: "",
                      bargeIn: false, reports: false, turns: new Map(), awaiting: [], turnId: null, localTurn: 0,
-                     dropTurns: new Set() });
+                     dropTurns: new Set(), features: [], paused: false, deleting: false, deletedCounts: null });
+  setFeatureButtons();
   $("mute").setAttribute("aria-pressed", "false");
   $("mute").setAttribute("aria-label", "Mute microphone");
   $("tip").textContent = TIP;
   updatePanel({});
 }
 
-// The panel shows only what turn_result carries; anything missing is "n/a" (mood, confidence, abstained and
-// memories are not sent yet: step 8).
+// The "Why did it answer this way?" panel, from turn_result.debug (step 8), on every turn_result. debugView turns every
+// value the server did not have into "n/a" (a crisis turn shows the crisis override instead of a reason).
 function updatePanel(m) {
+  const v = debugView(m.debug, m);
   const chip = $("why-strategy");
-  const strategy = m.crisis === true ? "Safety" : formatStrategy(m.strategy);
-  chip.textContent = strategy || "n/a";
-  chip.classList.toggle("chip-empty", !strategy);
-
-  // confidence / abstained / retrieved_memories: run_turn's own field names, shown if the server ever sends them.
-  meter("why-conf", "Emotion confidence", typeof m.confidence === "number" ? m.confidence : null);
-  meter("why-mood", "Mood", null);            // no mood value in the protocol yet (step 8 decides what it shows)
-  $("why-abstained").textContent = typeof m.abstained === "boolean" ? (m.abstained ? "Yes" : "No") : "n/a";
+  chip.textContent = v.strategy;
+  chip.classList.toggle("chip-empty", v.strategy === NA);
+  chip.classList.toggle("chip-crisis", v.crisis);
+  $("why-reason").textContent = v.reason;
+  $("why-reason").classList.toggle("crisis", v.crisis);
+  meter("why-conf", "Emotion confidence", v.confidence);
+  for (const bar of v.mood) meter(`why-mood-${bar.name}`, `Mood ${bar.name}`, bar);
+  $("why-mood-target").textContent = v.moodTarget;
+  $("why-abstained").textContent = v.abstained;
 
   const list = $("why-memories");
   list.replaceChildren();
-  const memories = Array.isArray(m.retrieved_memories) ? m.retrieved_memories : null;
-  if (!memories || !memories.length) {
-    list.append(Object.assign(document.createElement("li"), { className: "muted", textContent: memories ? "None" : "n/a" }));
+  if (v.memories === null || !v.memories.length) {
+    list.append(Object.assign(document.createElement("li"), { className: "muted", textContent: v.memoriesText || NA }));
   } else {
-    for (const mem of memories) {
-      const text = typeof mem === "string" ? mem : (mem && (mem.fact || mem.text)) || JSON.stringify(mem);
-      list.append(Object.assign(document.createElement("li"), { textContent: text }));
+    for (const mem of v.memories) {
+      const li = Object.assign(document.createElement("li"), { textContent: mem.fact });
+      li.append(Object.assign(document.createElement("span"), { className: "similarity",
+                                                                textContent: `similarity ${mem.similarity}` }));
+      list.append(li);
     }
   }
 }
 
+// value: {pct (0-100) or null, text ("42%" or "n/a")}. n/a leaves the bar empty: no made-up number.
 function meter(id, label, value) {
-  const ok = typeof value === "number" && Number.isFinite(value);
-  const pct = ok ? Math.round(Math.max(0, Math.min(1, value)) * 100) : 0;
-  $(`${id}-fill`).style.width = `${pct}%`;
-  $(id).textContent = ok ? `${pct}%` : "n/a";
-  $(`${id}-meter`).setAttribute("aria-label", `${label}: ${ok ? `${pct}%` : "n/a"}`);
+  $(`${id}-fill`).style.width = `${value.pct === null ? 0 : value.pct}%`;
+  $(id).textContent = value.text;
+  $(`${id}-meter`).setAttribute("aria-label", `${label}: ${value.text}`);
+}
+
+// ---------------------------------------------------------------- step 8: memory page and delete all
+
+function setFeatureButtons() {
+  for (const [id, feature] of FEATURE_BUTTONS) {
+    const on = s.features.includes(feature);
+    $(id).disabled = !on;
+    $(id).title = on ? "" : "Not available on this server";
+  }
+}
+
+function pauseForDialog() {
+  s.paused = $("memories-dialog").open || $("delete-dialog").open;   // the mic sends nothing while one is open
+  render();
+}
+
+function openMemories() {
+  if (!s.features.includes("memories") || !s.ws) return;
+  renderMemories(null);
+  $("memories-note").textContent = MEMORY_NOTE;
+  $("memories-dialog").showModal();
+  pauseForDialog();
+  send({ type: "list_memories" });                    // refreshed every time the dialog opens
+}
+
+function renderMemories(facts) {
+  const list = $("memories-list");
+  list.replaceChildren();
+  if (facts === null) { $("memories-status").textContent = "Loading…"; return; }
+  const model = memoriesModel(facts);
+  $("memories-status").textContent = [s.memoryNote, model.empty ? model.emptyText : ""].filter(Boolean).join(" ");
+  s.memoryNote = null;
+  for (const item of model.items) {
+    const li = Object.assign(document.createElement("li"), { className: "memory-item" });
+    li.append(Object.assign(document.createElement("span"), { className: "memory-fact", textContent: item.fact }));
+    const del = Object.assign(document.createElement("button"),
+      { type: "button", className: "btn btn-ghost", textContent: "Delete" });
+    del.setAttribute("aria-label", `Delete: ${item.fact}`);
+    del.addEventListener("click", () => {
+      del.disabled = true;
+      send({ type: "delete_memory", memory_id: item.id });   // memory_deleted, then a fresh memories list
+    });
+    li.append(del);
+    list.append(li);
+  }
+}
+
+function openDeleteAll() {
+  if (!s.features.includes("delete_all") || !s.ws) return;
+  $("delete-confirm").disabled = $("delete-cancel").disabled = false;
+  $("delete-confirm").textContent = "Delete everything";
+  $("delete-dialog").showModal();
+  pauseForDialog();
+}
+
+function confirmDeleteAll() {
+  if (s.deleting) return;
+  s.deleting = true;
+  $("delete-confirm").disabled = $("delete-cancel").disabled = true;
+  $("delete-confirm").textContent = "Deleting…";
+  send({ type: "delete_all", confirm: true });         // data_deleted, session_end "deleted", then the notice
 }
 
 // ---------------------------------------------------------------- wire up
 
 initConsent();
 $("mute").addEventListener("click", toggleMute);
+$("open-memories").addEventListener("click", openMemories);
+$("open-delete-all").addEventListener("click", openDeleteAll);
+$("memories-close").addEventListener("click", () => $("memories-dialog").close());
+$("delete-cancel").addEventListener("click", () => $("delete-dialog").close());
+$("delete-confirm").addEventListener("click", confirmDeleteAll);
+for (const id of ["memories-dialog", "delete-dialog"]) $(id).addEventListener("close", pauseForDialog);   // resume
+$("delete-dialog").addEventListener("cancel", (ev) => { if (s.deleting) ev.preventDefault(); });   // Esc mid-delete
 $("stop-speaking").addEventListener("click", stopSpeaking);
 $("end").addEventListener("click", endConversation);
 window.addEventListener("pagehide", () => { if (s.ws || s.mic) teardown(); });
