@@ -1123,7 +1123,7 @@ def test_ready_lists_the_memory_feature_and_the_stub_facts_can_be_listed_and_del
     w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.01, tone_seconds=0.05))
     with running(w):
         cm, ws, ready = start_ready(w)
-        assert ready["features"] == ["memories"]
+        assert ready["features"] == ["memories", "delete_all"]
         ws.send_json({"type": "list_memories"})
         assert until(ws, "memories")[-1]["facts"] == []                 # empty state
         send_audio(ws, BURST)
@@ -1169,7 +1169,7 @@ def test_an_agent_without_a_memory_page_offers_no_memory_feature(quiet):
     w = barge_world(quiet, agent=NoMemory(consent, sentence_delay=0.01, tone_seconds=0.05))
     with running(w):
         cm, ws, ready = start_ready(w)
-        assert ready["features"] == []
+        assert ready["features"] == ["delete_all"]                 # no memory page, still delete-all
         ws.send_json({"type": "list_memories"})
         err = until(ws, "error")[-1]
         assert err["code"] == "bad_message" and "no memory page" in err["message"]
@@ -1261,3 +1261,196 @@ def test_a_deleted_fact_is_never_retrieved_again_with_the_real_chroma_store(tmp_
         assert "The user has an exam on Monday." not in facts and "The user likes pizza." in facts
     finally:
         reopened.close()
+
+
+# ---------------------------------------------------------------- step 8, stage 2: delete all my data (server side)
+
+END_TYPES = ("data_deleted", "session_end", "<close>")
+
+
+def ending(msgs) -> list:
+    """Only the delete-all ending messages, in order (they are all sent by one task, so their order is fixed;
+    replies from other tasks, e.g. a turn_final, may come in between and are left out)."""
+    return [m for m in msgs if m["type"] in END_TYPES]
+
+
+def test_delete_all_in_stub_mode_needs_confirm_clears_the_demo_facts_and_ends_the_session(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.01, tone_seconds=0.05))
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert "delete_all" in ready["features"]
+        send_audio(ws, BURST)
+        until(ws, "listening")
+        assert len(w.agent.facts["alice"]) == 1
+        for bad in ({"type": "delete_all"}, {"type": "delete_all", "confirm": False},
+                    {"type": "delete_all", "confirm": "yes"}, {"type": "delete_all", "confirm": 1}):
+            ws.send_json(bad)
+            err = until(ws, "error")[-1]
+            assert err["code"] == "bad_message" and "nothing was deleted" in err["message"]
+        assert len(w.agent.facts["alice"]) == 1 and w.consent.users == {"alice"}     # nothing deleted
+        ws.send_json({"type": "delete_all", "confirm": True})
+        end = ending(until(ws, "<close>"))
+        assert [m["type"] for m in end] == list(END_TYPES)
+        assert end[0] == {"type": "data_deleted", "facts_removed": 1, "logs_removed": 0, "logs_skipped": 0}
+        assert end[1]["reason"] == "deleted" and end[2]["code"] == CLOSE_NORMAL
+        cm.__exit__(None, None, None)
+    assert "alice" not in w.agent.facts and w.consent.users == set()   # demo facts and in-memory consent cleared
+    assert list(quiet.iterdir()) == []                                 # nothing written to disk
+
+
+def test_delete_all_before_the_hello_is_refused_and_nothing_is_deleted(quiet):
+    w = barge_world(quiet)
+    w.agent.facts["alice"] = [{"memory_id": "x1", "fact": "(stub) kept", "timestamp": "t"}]
+    with running(w):
+        with connect(w) as ws:
+            ws.send_json({"type": "delete_all", "confirm": True})
+            got = until(ws, "<close>")
+        assert got[0]["code"] == "hello_required" and got[1]["code"] == CLOSE_POLICY
+    assert w.agent.facts["alice"][0]["fact"] == "(stub) kept"
+
+
+def _real_world(tmp_path, backend, strict=False):
+    """The real LiveAgent on the test stubs, CSM chain on a fake TTS, with JSON or Chroma memory (real MiniLM)."""
+    from test_live_agent import World, csm_voice
+
+    memory = None
+    if backend == "chroma":
+        pytest.importorskip("chromadb")
+        from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+        from memory_manager import ChromaMemoryManager
+
+        ef = DefaultEmbeddingFunction()
+        try:
+            ef(["warm-up"])
+        except Exception as e:  # noqa: BLE001
+            pytest.skip(f"default MiniLM embedder could not load: {e}")
+        world = World(tmp_path)
+        memory = ChromaMemoryManager(tmp_path / "vs", world.cfg["memory"], embedding_function=ef)
+        world.agent.memory = world.memory = memory
+    else:
+        world = World(tmp_path)
+    world.agent.voice = live_agent_gpu.AgentVoice(csm_voice(tmp_path, []), play=False)
+    det = TurnDetector(SETTINGS, CountingProb(), barge_in=STRICT if strict else None)
+    app = create_app(world.agent, det, FileConsent(world.consent_path), CFG, mode="stub")
+    w = SimpleNamespace(app=app, agent=world.agent, state=app.state.server, world=world, memory=memory)
+    return w
+
+
+def _close_memory(w):
+    if w.memory is not None:
+        w.memory.close()
+
+
+@pytest.mark.parametrize("backend", ["json", "chroma"])
+def test_delete_all_removes_facts_session_logs_and_consent_and_ends_the_session(tmp_path, monkeypatch, backend):
+    monkeypatch.chdir(tmp_path)
+    w = _real_world(tmp_path, backend)
+    world = w.world
+    try:
+        world.memory.store("alice", "The user has an exam on Monday.", None, {}, 0.5)
+        world.memory.store("alice", "The user likes pizza.", None, {}, 0.5)
+        world.memory.store("bob", "The user plays chess.", None, {}, 0.5)
+        world.asr.text = "Today was a long day."
+        with running(w):
+            cm, ws, ready = start_ready(w)
+            assert ready["features"] == ["memories", "delete_all"]
+            send_audio(ws, BURST)
+            got = until(ws, "listening", timeout=30)
+            n_audio = len([m for m in got if m["type"] == "audio"])
+            ws.send_json({"type": "playback", "turn_id": 1, "state": "done", "heard_seq": n_audio - 1,
+                          "heard_seconds": 0.3})
+            until(ws, "turn_final", timeout=10)                       # the turn's log line is written now
+            log = world.logger.path_for("alice")
+            assert log.is_file() and len(world.log_lines()) == 1
+            ws.send_json({"type": "delete_all", "confirm": True})
+            end = ending(until(ws, "<close>", timeout=30))
+            cm.__exit__(None, None, None)
+        assert [m["type"] for m in end] == list(END_TYPES) and end[1]["reason"] == "deleted"
+        assert end[0] == {"type": "data_deleted", "facts_removed": 2, "logs_removed": 1, "logs_skipped": 0}
+        assert world.memory.list_user_facts("alice") == []
+        assert [f["fact"] for f in world.memory.list_user_facts("bob")] == ["The user plays chess."]
+        assert not log.exists()
+        assert live_agent_gpu.safety_module.consent_given("alice", world.consent_path) is False
+        assert live_agent_gpu.safety_module.consent_given("bob", world.consent_path) is False   # never had it
+    finally:
+        _close_memory(w)
+
+
+def test_delete_all_while_a_reply_plays_leaves_no_fact_and_no_log_line(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    w = _real_world(tmp_path, "json", strict=True)
+    world = w.world
+    world.asr.text, world.llm.fact = "My exam is on Monday.", "The user has an exam on Monday."
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        until(ws, "<bytes>", timeout=30)                              # the reply is playing
+        ws.send_json({"type": "delete_all", "confirm": True})
+        got = until(ws, "<close>", timeout=30)
+        cm.__exit__(None, None, None)
+    cut = [m for m in got if m["type"] == "interrupted"]
+    assert len(cut) <= 1 and all(m["reason"] == "delete_all" and m["turn_id"] == 1 for m in cut)
+    assert [m["type"] for m in ending(got)] == list(END_TYPES)
+    assert world.memory.list_user_facts("alice") == []                # the turn's fact was removed with the rest
+    assert not world.logger.path_for("alice").exists() and world.log_lines() == []
+    assert world.agent.pending_turn("alice") is None
+    assert world.agent.finish_turn("alice", f"{world.agent.session_id}-1", 1) is None   # nothing left to log
+
+
+def test_delete_all_during_a_running_turn_waits_for_it_and_removes_what_it_stored(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    w = _real_world(tmp_path, "json")
+    world = w.world
+    world.memory.store("alice", "The user likes pizza.", None, {}, 0.5)
+    world.asr.text, world.llm.fact = "My exam is on Monday.", "The user has an exam on Monday."
+    gate, entered = threading.Event(), threading.Event()
+    real_extract = world.agent.extract_fn
+
+    def slow_extract(*a, **k):                                        # the turn is inside fact extraction
+        entered.set()
+        assert gate.wait(15)
+        return real_extract(*a, **k)
+
+    world.agent.extract_fn = slow_extract
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        send_audio(ws, BURST)
+        until(ws, "thinking")
+        assert entered.wait(10)
+        ws.send_json({"type": "delete_all", "confirm": True})
+        ws.send_bytes(SYNC)
+        assert "data_deleted" not in types(until(ws, "error"))       # queued behind the running turn
+        gate.set()                                                    # the turn stores its fact, then the delete runs
+        got = until(ws, "<close>", timeout=30)
+        cm.__exit__(None, None, None)
+    end = ending(got)
+    assert [m["type"] for m in end] == list(END_TYPES)
+    assert end[0]["facts_removed"] == 2                               # pizza + the fact the running turn stored
+    assert world.memory.list_user_facts("alice") == [] and world.log_lines() == []
+    assert world.agent.pending_turn("alice") is None
+
+
+def test_the_spoken_delete_command_still_works_through_the_server_and_reports_the_counts(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    w = _real_world(tmp_path, "json")
+    world = w.world
+    world.memory.store("alice", "The user likes pizza.", None, {}, 0.5)
+    with running(w):
+        cm, ws, _ = start_ready(w)
+        world.asr.text = "Please delete all my data."
+        send_audio(ws, BURST)
+        first = until(ws, "listening", timeout=30)
+        result = [m for m in first if m["type"] == "turn_result"][0]
+        assert result["status_label"] == "delete_confirm"
+        world.asr.text = "Yes."
+        send_audio(ws, BURST)
+        got = until(ws, "<close>", timeout=30)
+        cm.__exit__(None, None, None)
+    done = [m for m in got if m["type"] == "turn_result"][-1]
+    assert done["status_label"] == "deleted"
+    end = ending(got)
+    assert [m["type"] for m in end] == list(END_TYPES) and end[1]["reason"] == "deleted"
+    assert end[0] == {"type": "data_deleted", "facts_removed": 1, "logs_removed": 0, "logs_skipped": 0}
+    assert world.memory.list_user_facts("alice") == []
+    assert live_agent_gpu.safety_module.consent_given("alice", world.consent_path) is False

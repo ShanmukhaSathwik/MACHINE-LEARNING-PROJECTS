@@ -25,10 +25,13 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
                                                      reply), logged as stop_button
     {"type":"list_memories"}                         step 8: the hello user's remembered facts -> memories
     {"type":"delete_memory","memory_id":"..."}       step 8: forget one of them -> memory_deleted, then memories
+    {"type":"delete_all","confirm":true}             step 8: delete all my data (after the page asked the user):
+                                                     data_deleted, session_end {reason: "deleted"}, close
   Server -> browser (JSON, except the binary frame after each "audio" header)
     ready         {user_id, mode, sample_rate, format, silence_ms, max_turn_seconds, barge_in, barge_in_note,
                    turn_timeout_seconds, features}   barge_in_note says why barge-in is off (None when it is on);
-                                               features: what this server offers the page (step 8: "memories")
+                                               features: what this server offers the page (step 8: "memories",
+                                               "delete_all")
     listening     after ready and after every turn
     speech_start  {t}
     thinking      {duration, capped, turn_id}  the turn ended; the agent is working (incoming audio is ignored)
@@ -46,10 +49,13 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
                                                the sentences that started playing (finish_turn)
     memories      {facts: [{memory_id, fact, timestamp}]}   the hello user's facts, newest first ([] = none)
     memory_deleted {memory_id, deleted}        deleted false = not one of this user's facts (or already gone)
+    data_deleted  {facts_removed, logs_removed, logs_skipped}   the real counts of a delete-all (button or spoken
+                                               "delete all my data" + "yes"); logs_skipped = session logs kept
+                                               because git tracks them or git could not check; session_end follows
     session_end   {reason} after a deletion or a refusal (like vad_loop); the server then closes the connection
     error         {code, message, retry}  codes: origin_refused, busy, hello_required, bad_hello, consent_required,
                   bad_audio, bad_message, turn_failed, turn_timeout (retry true), agent_stuck (retry false),
-                  memory_failed (retry true)
+                  memory_failed (retry true), delete_failed (retry true)
   turn_id in thinking / audio / interrupted / turn_final / playback is this connection's turn number (1, 2, ...).
   One turn without interruption: ready, listening, speech_start, thinking, speaking, audio..., turn_result,
   listening, then turn_final (after the browser's playback report, or the estimate below).
@@ -59,6 +65,11 @@ only ever for the user of this connection's hello: another user's memory_id give
 agent's list_memories / forget (LiveAgent and StubAgent have them; "memories" is in ready.features only then).
 No login: the user is the name the page sends (from its ?user= address). On this localhost demo anyone at the
 computer can open the page with another name and see and delete that name's facts.
+Delete all (step 8): delete_all needs "confirm": true (else bad_message, nothing deleted). It cuts the reply that is
+playing and the turn that is running (their audio is dropped; interrupted reason "delete_all"), ignores the mic from
+then on, and queues agent.delete_user_data (facts, consent, session logs: memory_manager.delete_all_my_data, P9)
+BEHIND any running turn in the single worker: a fact or log line that turn writes is removed with the rest, and no
+finish_turn is submitted afterwards (one would find nothing to log). Then data_deleted, session_end, close.
 
 Consent (minimal until the consent screen of step 8): the hello must carry "consent": true, else consent_required
 and the connection closes before any audio is read: nothing is processed or stored. Real mode records it with the
@@ -213,6 +224,14 @@ def turn_result_message(r, capped) -> dict:
     return msg
 
 
+def data_deleted_message(report) -> dict:
+    """The page's counts from a delete_all_my_data report (step 8)."""
+    report = report or {}
+    return {"type": "data_deleted", "facts_removed": int(report.get("memories_removed") or 0),
+            "logs_removed": len(report.get("logs_removed") or []),
+            "logs_skipped": len(report.get("logs_skipped_tracked") or []) + len(report.get("logs_skipped_unchecked") or [])}
+
+
 # ---------------------------------------------------------------------------------------------
 # Consent stores
 # ---------------------------------------------------------------------------------------------
@@ -242,6 +261,12 @@ class MemoryConsent:
     def record(self, user_id) -> None:
         self.users.add(user_id)
 
+    def revoke(self, user_id) -> bool:
+        """True if consent was on record (like safety.revoke_consent)."""
+        had = user_id in self.users
+        self.users.discard(user_id)
+        return had
+
 
 # ---------------------------------------------------------------------------------------------
 # Stub agent
@@ -256,7 +281,8 @@ class StubAgent:
     after the cut is never handed over), defer_finish, finish_turn(...) and pending_turn(user_id). Nothing is written:
     finished turns are kept in self.finished.
     Step 8: list_memories / forget like LiveAgent's, on in-memory demo facts: every ok turn "remembers" one fact
-    "(stub) fact from turn N" (kept in self.facts only; nothing is written to disk)."""
+    "(stub) fact from turn N" (kept in self.facts only; nothing is written to disk). delete_user_data clears this
+    user's demo facts, pending turn and in-memory consent and returns a report shaped like delete_all_my_data's."""
 
     SENTENCES = ("Hello, this is the stub agent.", "No models are loaded.", "Each sentence has its own tone.")
     SAMPLE_RATE = 24000
@@ -348,6 +374,14 @@ class StubAgent:
     def list_memories(self, user_id) -> list:
         check_user_id(user_id)
         return [dict(f) for f in reversed(self.facts.get(user_id, []))]       # newest first, copies
+
+    def delete_user_data(self, user_id) -> dict:
+        check_user_id(user_id)
+        removed = len(self.facts.pop(user_id, []))
+        self.pending.pop(user_id, None)
+        revoke = getattr(self.consent, "revoke", None)
+        return {"user_id": user_id, "memories_removed": removed, "consent_revoked": bool(revoke(user_id)) if revoke
+                else False, "logs_removed": [], "logs_skipped_tracked": [], "logs_skipped_unchecked": []}
 
     def forget(self, user_id, memory_id) -> bool:
         check_user_id(user_id)
@@ -455,6 +489,8 @@ class Session:
         self.barge_in = False         # decided at the hello (config, strict profile, browser's echo cancellation)
         self.defer = callable(getattr(state.agent, "finish_turn", None))   # cancel + defer_finish + finish_turn
         self.memories = all(callable(getattr(state.agent, a, None)) for a in ("list_memories", "forget"))   # step 8
+        self.can_delete_all = callable(getattr(state.agent, "delete_user_data", None))
+        self.deleting = False        # delete_all accepted: the mic is ignored, no turn starts, the session ends
         self.gone = False            # the browser disconnected (or a send failed): drop what is left to send
         self.closed = asyncio.Event()
         self.turn_task = None
@@ -643,7 +679,7 @@ class Session:
             m = None
         kind = m.get("type") if isinstance(m, dict) else None
         if kind == "end_of_audio":
-            if self.phase == LISTENING:
+            if self.phase == LISTENING and not self.deleting:
                 self._handle_events(self.state.detector.flush())
         elif kind == "playback":
             self._on_playback(m)
@@ -651,17 +687,19 @@ class Session:
             self._on_stop()
         elif kind in ("list_memories", "delete_memory"):
             self._on_memory_request(kind, m)
+        elif kind == "delete_all":
+            self._on_delete_all(m)
         elif kind == "hello":
             self.error("bad_message", "hello was already received on this connection")
         else:
             self.error("bad_message", f"unknown message type {kind!r} (expected end_of_audio, playback, stop_speaking, "
-                                      "list_memories, delete_memory or binary audio)")
+                                      "list_memories, delete_memory, delete_all or binary audio)")
 
     def _on_audio(self, data):
         if len(data) % 2:
             self.error("bad_audio", f"audio frames must be 16-bit PCM (an even byte count), got {len(data)} bytes")
             return
-        if self.phase == THINKING or (self.phase == SPEAKING and not self._hearing_while_speaking()):
+        if self.deleting or self.phase == THINKING or (self.phase == SPEAKING and not self._hearing_while_speaking()):
             self.ignored_bytes += len(data)            # deaf: never reaches the detector
             return
         self._handle_events(self.state.detector.feed(np.frombuffer(data, dtype="<i2")))
@@ -697,7 +735,46 @@ class Session:
     # -- step 8: the "What I remember" page --
 
     def _features(self) -> list:
-        return ["memories"] if self.memories else []
+        return (["memories"] if self.memories else []) + (["delete_all"] if self.can_delete_all else [])
+
+    def _on_delete_all(self, m):
+        if not self.can_delete_all:
+            self.error("bad_message", "this agent cannot delete all data (delete_user_data)")
+            return
+        if m.get("confirm") is not True:
+            self.error("bad_message", 'delete_all needs {"type":"delete_all","confirm":true} after the user confirmed; '
+                                      "nothing was deleted")
+            return
+        if self.deleting:
+            return
+        self.deleting = True
+        for turn in [t for t in dict.fromkeys((self.audible, self.current)) if t is not None]:
+            if turn.dropped or (turn.done and turn is not self.audible):
+                continue                               # already cut, or over and not playing: nothing to stop
+            turn.cancel.cancel("stop_button")          # stop generating (a crisis reply accepts this reason too)
+            self._cut(turn, "stop_button")             # its remaining audio is dropped
+            self.send({"type": "interrupted", "turn_id": turn.n, "reason": "delete_all", "t": self._stream_t()})
+            self._spawn(self._wait_worker(turn))       # the watchdog still applies
+        for turn in self.turns.values():
+            turn.finish_submitted = True               # nothing more is logged: the delete removes this session's logs
+        agent, user_id = self.state.agent, self.user_id
+        try:
+            fut = self.loop.run_in_executor(self.state.executor, partial(agent.delete_user_data, user_id))
+        except RuntimeError:                           # the executor is shut down (server stopping)
+            return
+        self._spawn(self._send_deleted(fut))
+
+    async def _send_deleted(self, fut):
+        try:
+            report = await fut
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.deleting = False
+            self.error("delete_failed", f"deleting your data failed: {type(e).__name__}: {str(e)[:200]}", retry=True)
+            return
+        self.send(data_deleted_message(report))
+        self.send({"type": "session_end", "reason": "deleted"})
+        self.close(CLOSE_NORMAL, "session ended")
 
     def _on_memory_request(self, kind, m):
         if not self.memories:
@@ -795,6 +872,8 @@ class Session:
         if status_label(r) == "deleted" or r.get("status") == "refused":
             turn.finish_submitted = True               # nothing deferred: deleted / refused turns are never logged
             self.turns.pop(turn.n, None)
+            if status_label(r) == "deleted":           # spoken "delete all my data" + "yes": the same counts
+                self.send(data_deleted_message(r.get("report")))
             self.send({"type": "session_end", "reason": status_label(r)})
             self.close(CLOSE_NORMAL, "session ended")
             return
