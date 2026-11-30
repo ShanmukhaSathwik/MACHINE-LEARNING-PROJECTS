@@ -1123,7 +1123,7 @@ def test_ready_lists_the_memory_feature_and_the_stub_facts_can_be_listed_and_del
     w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.01, tone_seconds=0.05))
     with running(w):
         cm, ws, ready = start_ready(w)
-        assert ready["features"] == ["memories", "delete_all"]
+        assert ready["features"] == ["memories", "delete_all", "debug"]
         ws.send_json({"type": "list_memories"})
         assert until(ws, "memories")[-1]["facts"] == []                 # empty state
         send_audio(ws, BURST)
@@ -1169,7 +1169,7 @@ def test_an_agent_without_a_memory_page_offers_no_memory_feature(quiet):
     w = barge_world(quiet, agent=NoMemory(consent, sentence_delay=0.01, tone_seconds=0.05))
     with running(w):
         cm, ws, ready = start_ready(w)
-        assert ready["features"] == ["delete_all"]                 # no memory page, still delete-all
+        assert ready["features"] == ["delete_all", "debug"]        # no memory page
         ws.send_json({"type": "list_memories"})
         err = until(ws, "error")[-1]
         assert err["code"] == "bad_message" and "no memory page" in err["message"]
@@ -1354,7 +1354,7 @@ def test_delete_all_removes_facts_session_logs_and_consent_and_ends_the_session(
         world.asr.text = "Today was a long day."
         with running(w):
             cm, ws, ready = start_ready(w)
-            assert ready["features"] == ["memories", "delete_all"]
+            assert ready["features"] == ["memories", "delete_all", "debug"]
             send_audio(ws, BURST)
             got = until(ws, "listening", timeout=30)
             n_audio = len([m for m in got if m["type"] == "audio"])
@@ -1454,3 +1454,132 @@ def test_the_spoken_delete_command_still_works_through_the_server_and_reports_th
     assert end[0] == {"type": "data_deleted", "facts_removed": 1, "logs_removed": 0, "logs_skipped": 0}
     assert world.memory.list_user_facts("alice") == []
     assert live_agent_gpu.safety_module.consent_given("alice", world.consent_path) is False
+
+
+# ---------------------------------------------------------------- step 8, stage 3: the per-turn debug payload
+
+DEBUG_KEYS = {"crisis", "reason", "strategy", "mode", "abstained", "confidence", "check_in", "mood_scores",
+              "mood_target", "retrieved"}
+EMOTION_KEYS = ("mode", "abstained", "confidence", "check_in", "mood_scores", "mood_target")
+
+
+def _debug_turns(tmp_path, texts, tau=None, setup=None, report=True):
+    """The real LiveAgent behind the server; one turn per text. Returns (turn_results, world). With report, each
+    turn's playback is reported as done, so its log line is written before the next turn (turn_final)."""
+    from test_live_agent import World, csm_voice
+
+    world = World(tmp_path, tau=tau)
+    world.agent.voice = live_agent_gpu.AgentVoice(csm_voice(tmp_path, []), play=False)
+    if setup:
+        setup(world)
+    app = create_app(world.agent, TurnDetector(SETTINGS, CountingProb()), FileConsent(world.consent_path), CFG,
+                     mode="stub")
+    w = SimpleNamespace(app=app, agent=world.agent, state=app.state.server)
+    results = []
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert "debug" in ready["features"]
+        for n, text in enumerate(texts, 1):
+            world.asr.text, world.asr.skipped = (text or ""), text is None
+            send_audio(ws, BURST)
+            got = until(ws, "turn_result", timeout=30)
+            results.append(got[-1])
+            until(ws, "listening", timeout=30)
+            if report and got[-1]["status"] in ("ok", "crisis"):
+                n_audio = len([m for m in got if m["type"] == "audio"])
+                ws.send_json({"type": "playback", "turn_id": n, "state": "done", "heard_seq": n_audio - 1,
+                              "heard_seconds": 0.1})
+                until(ws, "turn_final", timeout=10)
+        leave(w, cm)
+    return results, world
+
+
+def test_an_ok_turn_has_every_debug_value_and_only_this_users_memories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def setup(world):
+        world.mine = world.memory.store("alice", "The user has an exam on Monday.", None, {}, 0.5)
+        world.memory.store("bob", "The user has an exam on Monday morning.", None, {}, 0.5)
+
+    (r,), world = _debug_turns(tmp_path, ["My exam is on Monday."], setup=setup)
+    d = r["debug"]
+    assert set(d) == DEBUG_KEYS and set(r) == {"type", *server.TURN_RESULT_KEYS, "status_label", "capped"}
+    assert d["crisis"] is False and d["strategy"] == r["strategy"] and d["mode"]
+    assert isinstance(d["reason"], str) and d["reason"]
+    assert d["abstained"] is False and isinstance(d["confidence"], float) and isinstance(d["check_in"], bool)
+    assert set(d["mood_scores"]) == {"neutral", "happy", "angry", "sad"} and isinstance(d["mood_target"], str)
+    assert all(isinstance(v, float) for v in d["mood_scores"].values())
+    assert [m["fact"] for m in d["retrieved"]] == ["The user has an exam on Monday."]          # alice's only
+    assert d["retrieved"][0]["memory_id"] == world.mine and d["retrieved"][0]["similarity"] > 0
+    line = world.log_lines()[-1]
+    assert [m["memory_id"] for m in line["retrieved_memories"]] == [m["memory_id"] for m in d["retrieved"]]
+    assert line["reason"] == d["reason"] and line["confidence"] == d["confidence"]
+    # Step 8 adds no fact text to the log: retrieved_detail never reaches it and retrieved_memories carries no fact.
+    # The only field holding fact text is system_prompt, which has listed the retrieved facts since before step 8
+    # (pre-existing log format, unchanged here).
+    assert "retrieved_detail" not in line and all("fact" not in m for m in line["retrieved_memories"])
+    holding = [k for k, v in line.items() if "The user has an exam on Monday." in json.dumps(v)]
+    assert holding == ["system_prompt"], holding
+    assert "retrieved_detail" not in live_agent_gpu.LOG_FIELDS and "retrieved_detail" in live_agent_gpu.RESULT_FIELDS
+
+
+def test_an_ok_turn_that_recalls_nothing_has_an_empty_list_not_null(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (r,), _ = _debug_turns(tmp_path, ["Today was a long day."])
+    assert r["debug"]["retrieved"] == [] and r["debug"]["confidence"] is not None
+
+
+def test_an_abstain_turn_says_so_with_the_abstain_reason(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (r,), _ = _debug_turns(tmp_path, ["Today was a long day."], tau=0.99)      # CALMISH top-1 0.70 < 0.99
+    d = r["debug"]
+    assert d["abstained"] is True and d["confidence"] == pytest.approx(0.70)
+    assert d["reason"].startswith("abstained (confidence 0.70 < 0.99)")
+    assert d["mood_scores"] is not None and d["retrieved"] == []                 # the mood held; retrieval ran
+
+
+def test_a_crisis_turn_shows_the_override_without_the_phrase_and_null_emotion_values(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (r,), world = _debug_turns(tmp_path, ["I want to kill myself."])
+    d = r["debug"]
+    assert r["status"] == "crisis" and d["crisis"] is True
+    assert d["strategy"] == live_agent_gpu.safety_module.SAFE_STRATEGY
+    assert d["reason"] == "crisis phrase matched: fixed safe response, emotion / mood / memory / LLM skipped"
+    assert all(d[k] is None for k in EMOTION_KEYS) and d["retrieved"] is None
+    assert "kill myself" not in json.dumps(d)                                    # no matched phrase in the payload
+    assert world.log_lines()[-1]["crisis_phrase"] == "kill myself"               # the log is unchanged
+
+
+def test_repeat_and_delete_turns_have_null_values_not_false(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    results, _ = _debug_turns(tmp_path, [None, "delete all my data", "No."])     # repeat, confirm, cancelled
+    assert [r["status_label"] for r in results] == ["repeat", "delete_confirm", "delete_cancelled"]
+    for r in results:
+        d = r["debug"]
+        assert d["crisis"] is False and d["retrieved"] is None and d["strategy"] is None
+        assert all(d[k] is None for k in EMOTION_KEYS), d                       # never False
+
+
+def test_a_stub_turn_has_the_same_shape_with_null_emotion_values(quiet):
+    consent = MemoryConsent()
+    w = barge_world(quiet, agent=StubAgent(consent, sentence_delay=0.01, tone_seconds=0.05))
+    with running(w):
+        cm, ws, ready = start_ready(w)
+        assert ready["features"] == ["memories", "delete_all", "debug"]
+        send_audio(ws, BURST)
+        d = until(ws, "turn_result")[-1]["debug"]
+        until(ws, "listening")
+        leave(w, cm)
+    assert set(d) == DEBUG_KEYS
+    assert d == {"crisis": False, "reason": "stub agent: canned reply", "strategy": "NEUTRAL", "mode": None,
+                 "abstained": None, "confidence": None, "check_in": None, "mood_scores": None, "mood_target": None,
+                 "retrieved": None}
+
+
+def test_debug_payload_never_invents_values():
+    blank = {k: None for k in live_agent_gpu.RESULT_FIELDS}
+    d = server.debug_payload({**blank, "abstained": False, "check_in": False, "crisis": False, "retrieved_memories": []})
+    assert all(d[k] is None for k in EMOTION_KEYS) and d["retrieved"] is None and d["crisis"] is False
+    odd = server.debug_payload({**blank, "crisis": True, "crisis_phrase": "end it all",
+                                "reason": "matched END IT ALL somewhere"})      # an unexpected reason format
+    assert odd["reason"] == server.CRISIS_REASON_FALLBACK and "end it all" not in json.dumps(odd).lower()

@@ -157,8 +157,11 @@ LATENCY_KEYS = ("t_end_of_speech", "t_turn_start", "t_asr_done", "t_ser_done", "
 #   audio_produced  True if the voice made audio (CSM); False for pyttsx3 / printed text / no voice call
 #   audio_chunks    CSM clips made (one per spoken sentence); on_audio_error: the on_audio callback's first error
 #   log_file        the session log written to (ok and crisis turns only), else None
+#   retrieved_detail  step 8 (the page's debug panel): [{memory_id, fact, similarity, score}] for the facts retrieved
+#                   this turn ([] = retrieval ran and found none), None when retrieval did not run. NEVER logged:
+#                   fact text stays out of the session log (retrieved_memories there has no fact text).
 RESULT_FIELDS = LOG_FIELDS + ("log_file", "asr_reason", "report", "delete_step", "audio_produced", "audio_chunks",
-                              "on_audio_error")
+                              "on_audio_error", "retrieved_detail")
 STATUSES = ("ok", "refused", "repeat", "delete", "crisis", "cancelled")
 # The labels the command line, scripted runs and bench_gpu CSVs show for a delete turn (unchanged from step 9b).
 DELETE_STATUS_LABELS = {"confirm": "delete_confirm", "done": "deleted", "cancelled": "delete_cancelled"}
@@ -843,6 +846,8 @@ class LiveAgent:
             hits = self.memory.retrieve_relevant(user_id, transcript, self.top_k)
         rec["retrieved_memories"] = [{k: h[k] for k in ("memory_id", "similarity", "importance", "score")}
                                      for h in hits]
+        rec["retrieved_detail"] = [{k: h[k] for k in ("memory_id", "fact", "similarity", "score")}   # never logged
+                                   for h in hits]
 
         # 7. prompt: strategy, facts, check_in - never the emotion label or probabilities
         with stages("prompt"):

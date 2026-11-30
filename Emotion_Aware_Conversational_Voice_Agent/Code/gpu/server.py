@@ -31,7 +31,7 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
     ready         {user_id, mode, sample_rate, format, silence_ms, max_turn_seconds, barge_in, barge_in_note,
                    turn_timeout_seconds, features}   barge_in_note says why barge-in is off (None when it is on);
                                                features: what this server offers the page (step 8: "memories",
-                                               "delete_all")
+                                               "delete_all", "debug")
     listening     after ready and after every turn
     speech_start  {t}
     thinking      {duration, capped, turn_id}  the turn ended; the agent is working (incoming audio is ignored)
@@ -40,7 +40,12 @@ Protocol on /ws (every step-7 addition is a new message type or a new field: old
                   byte_length bytes (int16 PCM). One sender task writes everything and sends a header and its frame
                   back to back, so nothing ever comes between them.
     turn_result   {turn_id, status, status_label, delete_step, transcript, reply, strategy, crisis, check_in,
-                   audio_chunks, capped}       turn_id here is the agent's own (log) turn id
+                   audio_chunks, capped, debug}   turn_id here is the agent's own (log) turn id; debug (step 8):
+                   {crisis, reason, strategy, mode, abstained, confidence, check_in, mood_scores, mood_target,
+                    retrieved: [{memory_id, fact, similarity, score}]} for the "Why did it answer this way?" panel.
+                   null = that value does not exist for this turn (emotion / retrieval did not run: crisis, repeat,
+                   delete and stub turns), never an invented False or number; retrieved [] = retrieval ran, found none.
+                   A crisis turn: crisis true, the override's strategy and reason, without the matched phrase.
     interrupted   {turn_id, reason, t}         reason barge_in | stop_button | timeout: stop playing turn N now; no
                                                audio of turn N follows
     turn_final    {turn_id, interrupted, interrupt_reason, reply, sentences_heard, sentences_generated,
@@ -110,6 +115,7 @@ import asyncio
 import itertools
 import json
 import mimetypes
+import re
 import sys
 import time
 import traceback
@@ -144,7 +150,9 @@ DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8765
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 CLOSE_NORMAL, CLOSE_POLICY, CLOSE_INTERNAL, CLOSE_TRY_AGAIN = 1000, 1008, 1011, 1013
 TURN_RESULT_KEYS = ("turn_id", "status", "delete_step", "transcript", "reply", "strategy", "crisis", "check_in",
-                    "audio_chunks")
+                    "audio_chunks", "debug")
+MOOD_CLASSES = ("neutral", "happy", "angry", "sad")
+CRISIS_REASON_FALLBACK = "crisis phrase matched: fixed safe response, emotion / mood / memory / LLM skipped"
 BUSY_ACTIVE = "busy: another session is active"
 BUSY_FINISHING = "busy, finishing previous turn, retry shortly"
 STUCK_MESSAGE = "the agent is stuck: restart the server"
@@ -220,8 +228,44 @@ def to_pcm16(audio) -> bytes:
 
 def turn_result_message(r, capped) -> dict:
     msg = {"type": "turn_result", **{k: r.get(k) for k in TURN_RESULT_KEYS}}
-    msg.update(status_label=status_label(r), capped=bool(capped))
+    msg.update(status_label=status_label(r), capped=bool(capped), debug=debug_payload(r))
     return msg
+
+
+def _crisis_reason(r):
+    """The crisis override's own reason, with the matched phrase taken out (the page never shows it)."""
+    reason, phrase = r.get("reason"), r.get("crisis_phrase")
+    if not isinstance(reason, str):
+        return None
+    if isinstance(phrase, str) and phrase:
+        reason = reason.replace(f"{phrase!r} ", "").replace(phrase, "")
+        if re.search(re.escape(phrase), reason, re.IGNORECASE):
+            return CRISIS_REASON_FALLBACK
+    return re.sub(r"\s{2,}", " ", reason).strip()
+
+
+def debug_payload(r) -> dict:
+    """turn_result.debug (step 8): the turn's own values, never invented. Emotion values (abstained, confidence,
+    check_in, mood) exist only when the emotion model ran this turn (confidence is set); retrieved only when retrieval
+    ran (retrieved_detail is a list). Everything comes from this turn's run_turn result, i.e. the hello user's data."""
+    emotion_ran = isinstance(r.get("confidence"), (int, float)) and not isinstance(r.get("confidence"), bool)
+    crisis = bool(r.get("crisis"))
+    mood = r.get("mood_scores") if emotion_ran and isinstance(r.get("mood_scores"), dict) else None
+    detail = r.get("retrieved_detail")
+    return {
+        "crisis": crisis,
+        "reason": _crisis_reason(r) if crisis else r.get("reason"),
+        "strategy": r.get("strategy"),
+        "mode": r.get("mode") if emotion_ran else None,
+        "abstained": bool(r.get("abstained")) if emotion_ran else None,
+        "confidence": float(r["confidence"]) if emotion_ran else None,
+        "check_in": bool(r.get("check_in")) if emotion_ran else None,
+        "mood_scores": ({c: float(mood[c]) for c in MOOD_CLASSES if isinstance(mood.get(c), (int, float))}
+                        if mood else None),
+        "mood_target": mood.get("target") if mood else None,
+        "retrieved": ([{k: h.get(k) for k in ("memory_id", "fact", "similarity", "score")} for h in detail]
+                      if isinstance(detail, list) else None),
+    }
 
 
 def data_deleted_message(report) -> dict:
@@ -735,7 +779,7 @@ class Session:
     # -- step 8: the "What I remember" page --
 
     def _features(self) -> list:
-        return (["memories"] if self.memories else []) + (["delete_all"] if self.can_delete_all else [])
+        return (["memories"] if self.memories else []) + (["delete_all"] if self.can_delete_all else []) + ["debug"]
 
     def _on_delete_all(self, m):
         if not self.can_delete_all:
